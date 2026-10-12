@@ -23,9 +23,21 @@ export class ExporterService {
     return url;
   }
 
+  private static normalizeCurrency(raw?: string): string {
+    if (!raw || typeof raw !== 'string') return 'TRY';
+    const trimmed = raw.trim().toUpperCase();
+    if (trimmed === 'TL' || trimmed === 'TRY' || trimmed === '₺') return 'TRY';
+    if (trimmed === 'EUR' || trimmed === '€') return 'EUR';
+    if (trimmed === 'USD' || trimmed === '$') return 'USD';
+    if (trimmed === 'GBP' || trimmed === '£') return 'GBP';
+    return trimmed || 'TRY';
+  }
+
   /** §3.1 document shape, with lat/lng echoed for convenience. */
   public static venueToObject(venue: IVenueDocument): Record<string, any> {
     const plainVenue = (venue as any).toObject ? (venue as any).toObject({ getters: true, virtuals: true }) : venue;
+    const menuCurrency = ExporterService.normalizeCurrency(plainVenue.menu?.currency);
+
     return {
       id: String(plainVenue._id || venue._id),
       google_place_id: plainVenue.google_place_id,
@@ -72,7 +84,7 @@ export class ExporterService {
         webp_image_url: this.formatUrl(photo.webp_image_url),
       })),
       menu: {
-        currency: plainVenue.menu?.currency || 'TRY',
+        currency: menuCurrency,
         updated_at: plainVenue.menu?.updated_at,
         source_url: plainVenue.menu?.source_url,
         extraction_method: plainVenue.menu?.extraction_method,
@@ -84,7 +96,7 @@ export class ExporterService {
             name: item.name,
             description: item.description,
             price: item.price,
-            currency: item.currency,
+            currency: ExporterService.normalizeCurrency(item.currency || menuCurrency),
             original_image_url: item.original_image_url,
             webp_image_url: this.formatUrl(item.webp_image_url),
             is_available: item.is_available,
@@ -256,7 +268,11 @@ export class ExporterService {
     ];
 
     const escape = (value: unknown): string => {
-      const text = value === undefined || value === null ? '' : String(value);
+      let text = value === undefined || value === null ? '' : String(value);
+      // Neutralize CSV / formula injection (=, +, -, @, \t, \r)
+      if (/^[=+\-@\t\r]/.test(text)) {
+        text = `'${text}`;
+      }
       return /[",\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
     };
 

@@ -40,6 +40,5 @@ export function errorHandler(
   res.status(statusCode).json({
     status: 'error',
     message: error.message || 'Internal server error',
-    ...(config.env === 'development' && statusCode >= 500 ? { stack: error.stack } : {}),
   });
 }

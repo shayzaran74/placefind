@@ -90,6 +90,16 @@ export class ScraperService {
     return 'TRY';
   }
 
+  public static normalizeCurrency(raw: string): string {
+    if (!raw || typeof raw !== 'string') return 'TRY';
+    const trimmed = raw.trim().toUpperCase();
+    if (trimmed === 'TL' || trimmed === 'TRY' || trimmed === '₺') return 'TRY';
+    if (trimmed === 'EUR' || trimmed === '€') return 'EUR';
+    if (trimmed === 'USD' || trimmed === '$') return 'USD';
+    if (trimmed === 'GBP' || trimmed === '£') return 'GBP';
+    return trimmed || 'TRY';
+  }
+
   /** Pass 1: schema.org Menu / MenuSection / MenuItem in JSON-LD. */
   private static extractFromJsonLd($: cheerio.CheerioAPI): IMenuCategory[] {
     const categories: IMenuCategory[] = [];
@@ -114,7 +124,7 @@ export class ScraperService {
             name: String(entry.name).trim(),
             description: entry.description ? String(entry.description).trim() : undefined,
             price: price ?? 0,
-            currency: offer?.priceCurrency || 'TRY',
+            currency: ScraperService.normalizeCurrency(offer?.priceCurrency || 'TRY'),
             original_image_url: image,
             is_available: true,
           });
@@ -840,7 +850,30 @@ export class ScraperService {
       if (typeof name !== 'string' || !name.trim() || name.length < 2 || name.length > 150) return false;
 
       const hasPrice = obj.price !== undefined || obj.unit_price !== undefined || obj.price_after_discount !== undefined || obj.priceObject !== undefined;
-      const hasImage = Boolean(obj.fileUrl || obj.imageUrl || obj.image || obj.logoUrl || obj.photo || obj.avatar || obj.src);
+      const hasImage = Boolean(
+        obj.fileUrl ||
+        obj.imageUrl ||
+        obj.imageURL ||
+        obj.image_url ||
+        obj.image ||
+        obj.images ||
+        obj.picURL ||
+        obj.picUrl ||
+        obj.picUrls ||
+        obj.picture ||
+        obj.pictures ||
+        obj.squareImage ||
+        obj.squareImageUrl ||
+        obj.productImage ||
+        obj.productImages ||
+        obj.logoUrl ||
+        obj.photo ||
+        obj.photos ||
+        obj.avatar ||
+        obj.src ||
+        obj.thumbnail ||
+        obj.thumbnailUrl
+      );
       const hasDesc = Boolean(obj.description || obj.desc || obj.short_description);
       const isProdType = obj.type === 'product' || (obj.__typename && String(obj.__typename).toLowerCase().includes('product')) || Boolean(obj.productId || obj.product_id);
 
@@ -871,17 +904,78 @@ export class ScraperService {
 
       if (price === null || !Number.isFinite(price)) price = 0;
 
-      const desc = String(prod.description || prod.desc || prod.short_description || '').replace(/\s+/g, ' ').trim();
-      const description = desc && desc !== name ? desc : undefined;
+      let rawDesc = prod.description || prod.desc || prod.short_description;
+      if (typeof rawDesc === 'object' && rawDesc !== null) {
+        rawDesc = rawDesc.tr || rawDesc.en || rawDesc.text || rawDesc.value || '';
+      }
+      const desc = typeof rawDesc === 'string' ? rawDesc.replace(/\s+/g, ' ').trim() : '';
+      const description = desc && desc !== name && desc !== '[object Object]' ? desc : undefined;
 
-      let rawImg = prod.fileUrl || prod.logoUrl || prod.imageUrl || prod.image || prod.avatar || prod.hero_image || prod.photo;
-      if (Array.isArray(rawImg)) rawImg = rawImg[0];
-      if (typeof rawImg === 'object' && rawImg) rawImg = rawImg.url || rawImg.fileUrl || rawImg.src;
+      let rawImg =
+        prod.picURL ||
+        prod.picUrl ||
+        prod.picUrls ||
+        prod.picURLs ||
+        prod.imageUrl ||
+        prod.imageURL ||
+        prod.image_url ||
+        prod.imageUrls ||
+        prod.image ||
+        prod.images ||
+        prod.squareImage ||
+        prod.squareImageUrl ||
+        prod.wideImage ||
+        prod.wideImageUrl ||
+        prod.productImage ||
+        prod.productImages ||
+        prod.picture ||
+        prod.pictures ||
+        prod.photo ||
+        prod.photos ||
+        prod.fileUrl ||
+        prod.logoUrl ||
+        prod.avatar ||
+        prod.hero_image ||
+        prod.thumbnail ||
+        prod.thumbnailUrl;
+
+      if (Array.isArray(rawImg)) {
+        rawImg = rawImg.find((img) => Boolean(img)) || rawImg[0];
+      }
+      if (typeof rawImg === 'object' && rawImg !== null) {
+        rawImg = rawImg.url || rawImg.fileUrl || rawImg.src || rawImg.href || rawImg.picURL || rawImg.picUrl || rawImg.path;
+      }
 
       let original_image_url: string | undefined;
       if (typeof rawImg === 'string' && rawImg && !rawImg.startsWith('data:')) {
+        let imgUrl = rawImg.trim();
+        // Ignore tag badge icons (e.g., product-tag icons for Organik, Vegan, etc.) if unpriced
+        if (price === 0 && (imgUrl.includes('/product-tag/') || /product-tag/i.test(imgUrl))) {
+          return null;
+        }
+
+        if (!imgUrl.startsWith('http://') && !imgUrl.startsWith('https://')) {
+          if (imgUrl.startsWith('//')) {
+            imgUrl = `https:${imgUrl}`;
+          } else if (
+            imgUrl.includes('getir') ||
+            imgUrl.startsWith('product/') ||
+            imgUrl.startsWith('product-tag/') ||
+            /^\d+_\d+x\d+\.(jpg|png|webp|jpeg)/i.test(imgUrl) ||
+            /^\d+\.(jpg|png|webp|jpeg)/i.test(imgUrl) ||
+            /^[a-f0-9-]+\.(jpg|png|webp|jpeg)/i.test(imgUrl)
+          ) {
+            imgUrl = `https://market-product-images-cdn.getirapi.com/${imgUrl.replace(/^\//, '')}`;
+          } else {
+            try {
+              imgUrl = new URL(imgUrl, baseUrl).toString();
+            } catch {
+              imgUrl = rawImg;
+            }
+          }
+        }
         try {
-          original_image_url = ImageService.optimizeUrl(new URL(rawImg, baseUrl).toString());
+          original_image_url = ImageService.optimizeUrl(imgUrl);
         } catch {
           original_image_url = undefined;
         }
@@ -891,6 +985,21 @@ export class ScraperService {
       const catName = (typeof explicitCat === 'string' && explicitCat.length >= 2 && explicitCat.length <= 90
         ? explicitCat
         : defaultCatName || 'Menü').replace(/\s+/g, ' ').trim();
+
+      let itemCurrency = 'TRY';
+      if (typeof prod.currency === 'string' && prod.currency.trim()) {
+        itemCurrency = prod.currency.trim();
+      } else if (prod.currency && typeof prod.currency === 'object') {
+        const c = prod.currency.code || prod.currency.symbol || prod.currency.name || prod.currency.currency || prod.currency.isoCode;
+        if (typeof c === 'string' && c.trim()) {
+          itemCurrency = c.trim();
+        }
+      } else if (typeof prod.currency_code === 'string' && prod.currency_code.trim()) {
+        itemCurrency = prod.currency_code.trim();
+      } else if (typeof prod.currencyCode === 'string' && prod.currencyCode.trim()) {
+        itemCurrency = prod.currencyCode.trim();
+      }
+      itemCurrency = ScraperService.normalizeCurrency(itemCurrency);
 
       const itemKey = `${catName}:${name}`.toLowerCase();
       if (seenItems.has(itemKey)) return null;
@@ -903,7 +1012,7 @@ export class ScraperService {
           name,
           description,
           price,
-          currency: prod.currency || 'TRY',
+          currency: itemCurrency,
           original_image_url,
           is_available: prod.isAvailable !== false && prod.is_available !== false,
         },

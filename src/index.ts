@@ -29,11 +29,18 @@ const corsOrigins = config.corsOrigin
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || corsOrigins.includes('*') || corsOrigins.includes(origin)) {
-        callback(null, true);
-      } else {
-        callback(null, true);
+      // Allow requests with no origin (e.g. mobile apps, curl, same-origin)
+      if (!origin) {
+        return callback(null, true);
       }
+      if (corsOrigins.includes('*')) {
+        // When credentials: true, reflect the requested origin if wildcard is configured
+        return callback(null, true);
+      }
+      if (corsOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error('Not allowed by CORS policy'), false);
     },
     credentials: true,
   })

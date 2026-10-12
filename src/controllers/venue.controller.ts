@@ -39,6 +39,25 @@ function hostLabel(url: URL): string {
   return url.hostname.replace(/^www\./i, '');
 }
 
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const FORBIDDEN_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '169.254.169.254']);
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  if (FORBIDDEN_HOSTNAMES.has(hostname.toLowerCase())) return true;
+  // Match private IPv4 ranges: 10.x.x.x, 172.16-31.x.x, 192.168.x.x, 127.x.x.x
+  if (
+    /^(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})$/.test(
+      hostname
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** Accepts "example.com/menu" as readily as a full URL. */
 export function parseIngestUrl(raw: unknown): URL {
   const text = String(raw ?? '').trim();
@@ -54,8 +73,8 @@ export function parseIngestUrl(raw: unknown): URL {
   if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') {
     throw new ApiError(400, `Only http(s) URLs can be ingested, got "${candidate.protocol}"`);
   }
-  if (!candidate.hostname.includes('.')) {
-    throw new ApiError(400, `"${text}" has no resolvable host`);
+  if (!candidate.hostname.includes('.') || isPrivateOrLocalHost(candidate.hostname)) {
+    throw new ApiError(400, `"${text}" is not a permissible external host`);
   }
 
   return candidate;
@@ -75,8 +94,8 @@ function bool(value: unknown): boolean | undefined {
 function buildFilter(query: Record<string, any>): FilterQuery<IVenueDocument> {
   const filter: FilterQuery<IVenueDocument> = {};
 
-  if (query.city) filter['address.city'] = new RegExp(`^${String(query.city).trim()}`, 'i');
-  if (query.district) filter['address.district'] = new RegExp(`^${String(query.district).trim()}`, 'i');
+  if (query.city) filter['address.city'] = new RegExp(`^${escapeRegex(String(query.city).trim())}`, 'i');
+  if (query.district) filter['address.district'] = new RegExp(`^${escapeRegex(String(query.district).trim())}`, 'i');
   if (query.type) filter.primary_type = String(query.type);
   if (query.provider) filter['digital_presence.qr_menu_provider'] = String(query.provider);
   if (query.source) filter.data_source = String(query.source);
@@ -97,7 +116,7 @@ function buildFilter(query: Record<string, any>): FilterQuery<IVenueDocument> {
   if (hasEmail === false) filter['contacts.emails.0'] = { $exists: false };
 
   if (query.min_rating) filter.rating = { $gte: num(query.min_rating, 0) };
-  if (query.q) filter.name = new RegExp(String(query.q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  if (query.q) filter.name = new RegExp(escapeRegex(String(query.q).trim()), 'i');
 
   return filter;
 }

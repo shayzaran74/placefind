@@ -327,10 +327,26 @@
     box.innerHTML = message;
   }
 
+  async function parseJsonResponse(response) {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      return await response.json();
+    }
+    const text = await response.text();
+    if (text.trim().startsWith('<')) {
+      throw new Error(`Sunucu HTML yanıtı döndürdü (HTTP ${response.status}). Sunucu hatası (500) veya bot engeli (CAPTCHA/403) oluşmuş olabilir.`);
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`Geçersiz API yanıtı (HTTP ${response.status})`);
+    }
+  }
+
   // ── System status & stats ───────────────────────────────────────────────
   async function loadStatus() {
     try {
-      const health = await (await fetch('/health')).json();
+      const health = await parseJsonResponse(await fetch('/health'));
       const dot = (ok) => `<span class="w-2 h-2 rounded-full ${ok ? 'bg-emerald-400 animate-pulse' : 'bg-rose-500'}"></span>`;
       const providers = health.providers || { active: '—', available: [] };
       const ready = (providers.available || []).filter((p) => p.configured).map((p) => p.provider);
@@ -358,7 +374,7 @@
 
   async function loadStats() {
     try {
-      const { summary, image_pipeline: img, queue } = await (await fetch('/api/v1/venues/stats')).json();
+      const { summary, image_pipeline: img, queue } = await parseJsonResponse(await fetch('/api/v1/venues/stats'));
       $('statsStrip').innerHTML = [
         statCard('fa-store', 'amber', 'Toplam Mekan', summary.total_venues, `Ortalama puan ${summary.avg_rating ?? '—'}`),
         statCard('fa-qrcode', 'emerald', 'QR Menü', summary.with_qr_menu, `%${summary.qr_menu_penetration_percent} penetrasyon`),
@@ -387,7 +403,7 @@
     return params;
   }
 
-  // ── Venue rendering ─────────────────────────────────────────────────────
+  // ── Venue rendering ────────────────────────────────────────────────     function venueCard(venue) {
   function venueCard(venue) {
     const presence = venue.digital_presence || {};
     const contacts = venue.contacts || {};
@@ -552,7 +568,7 @@
         url = `/api/v1/venues?${params}`;
       }
 
-      const payload = await (await fetch(url)).json();
+      const payload = await parseJsonResponse(await fetch(url));
       const venues = payload.data || [];
 
       $('venueCount').textContent = venues.length;
@@ -581,7 +597,7 @@
     pollTimer = setInterval(async () => {
       ticks++;
       try {
-        const { queue } = await (await fetch('/api/v1/venues/stats')).json();
+        const { queue } = await parseJsonResponse(await fetch('/api/v1/venues/stats'));
         const pending = queue.available ? queue.waiting + queue.active : 0;
 
         if (queue.available) {
@@ -633,7 +649,7 @@
         }),
       });
 
-      const payload = await response.json();
+      const payload = await parseJsonResponse(response);
       $('scanFeedback').classList.remove('hidden');
 
       if (!response.ok && response.status !== 202) {
