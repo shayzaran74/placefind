@@ -142,19 +142,28 @@ export function parseTurkishAddress(formatted?: string): IParsedAddressParts {
   }
   if (!segments.length) return parts;
 
+  // Marketplaces fill an unknown region with a bare "X".
+  while (segments.length > 1 && segments[segments.length - 1].length < 2) segments.pop();
   const tail = segments[segments.length - 1];
 
   // "34714 Kadıköy/İstanbul" or "Kadıköy/İstanbul"
-  const postal = tail.match(/\b(\d{5})\b/);
+  // No \b in front: Maps can glue the unit to it, "No:4 cafe06490 Çankaya/Ankara".
+  const postal = tail.match(/(?<!\d)(\d{5})\b/);
   if (postal) parts.postal_code = postal[1];
 
-  const withoutPostal = tail.replace(/\b\d{5}\b/, '').trim();
+  const withoutPostal = tail.replace(/^.*?(?<!\d)\d{5}\b/, '').trim() || tail.replace(/\d{5}/, '').trim();
   const slash = withoutPostal.split('/');
   if (slash.length >= 2) {
     parts.district = slash[0].trim() || undefined;
     parts.city = slash[slash.length - 1].trim() || undefined;
   } else if (withoutPostal) {
     parts.city = withoutPostal;
+    // "..., 06170 Yenimahalle/Ankara, Ankara": the pair sits one step earlier.
+    const pair = segments[segments.length - 2]?.match(/(?:(\d{5})\s+)?([^\d/]+)\/([^\d/]+)$/);
+    if (pair && pair[3].trim().toLocaleLowerCase('tr') === withoutPostal.toLocaleLowerCase('tr')) {
+      parts.district = pair[2].trim();
+      parts.postal_code = parts.postal_code || pair[1];
+    }
   }
 
   // The leading segment is the neighbourhood when it carries no street number.

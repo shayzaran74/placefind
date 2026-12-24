@@ -3,7 +3,9 @@ import { Request, Response } from 'express';
 import mongoose, { FilterQuery } from 'mongoose';
 import { Job } from 'bullmq';
 import { Venue, IVenueDocument, CRM_STATUSES } from '../models/Venue';
-import { searchPlaces, providerStatus } from '../providers';
+import { Scan } from '../models/Scan';
+import { areaRadius, planCells } from '../services/scanPlan';
+import { searchPlaces, providerStatus, getProvider } from '../providers';
 import { EnrichmentService } from '../services/enrichment.service';
 import { ExporterService, ExportFormat, EXPORT_FORMATS } from '../services/exporter.service';
 import { ScraperService } from '../services/scraper.service';
@@ -15,6 +17,9 @@ import { ImageService } from '../services/image.service';
 import {
   enqueueScrape,
   enqueueDiscovery,
+  removeScanSearches,
+  findJob,
+  getDiscoverQueue,
   getScrapeQueue,
   getQueueStats,
   isDiscoverJob,
@@ -165,6 +170,10 @@ function toSummary(venue: any): any {
   };
 }
 
+function scanView({ cells, area: _area, ...scan }: any): any {
+  return { ...scan, cell_count: cells.length };
+}
+
 async function describeJob(job: Job): Promise<Record<string, any>> {
   const discovery = isDiscoverJob(job.data);
   return {
@@ -189,9 +198,9 @@ function objectIds(raw: unknown): mongoose.Types.ObjectId[] {
   return ids.map((id) => new mongoose.Types.ObjectId(id));
 }
 
-function textList(raw: unknown, field: string): string[] {
+function textList(raw: unknown, field: string, max = 20): string[] {
   if (!Array.isArray(raw)) throw new ApiError(400, `${field} must be an array`);
-  return Array.from(new Set(raw.map((v) => String(v).trim().slice(0, 200)).filter(Boolean))).slice(0, 20);
+  return Array.from(new Set(raw.map((v) => String(v).trim().slice(0, 200)).filter(Boolean))).slice(0, max);
 }
 
 /** Queues a re-run for a stored venue; null when Redis is unavailable. */
@@ -239,6 +248,102 @@ function refreshInput(venue: IVenueDocument): { place: IGooglePlaceRaw; preferSc
 }
 
 export class VenueController {
+  /**
+   * POST /api/v1/venues/scans { keywords[], place | lat+lng, radius, coverage }
+   * Searches every topic across an area. radius 0 means the place's whole
+   * outline; coverage "full" splits the area so no cell exceeds what one Maps
+   * search can return.
+   */
+  public static startScan = asyncHandler(async (req: Request, res: Response) => {
+    const body = req.body || {};
+    const keywords = textList(body.keywords, 'keywords', 60).filter((word) => word.length >= 2);
+    if (!keywords.length) throw new ApiError(400, 'En az bir konu seçin.');
+    const place = String(body.place || '').trim().slice(0, 200);
+    const provider = body.provider ? String(body.provider) : undefined;
+    if (provider && !getProvider(provider)?.isConfigured()) {
+      throw new ApiError(400, 'Bu veri kaynağı ayarlanmamış. "Otomatik" seçin.');
+    }
+
+    // "Çankaya" as the topic makes Google open the district, not list venues.
+    const fold = (text: string): string => text.toLocaleLowerCase('tr').replace(/\s+/g, ' ').trim();
+    const placeNames = place.split(/[,/]/).map(fold);
+    const misplaced = keywords.find((word) => placeNames.includes(fold(word)));
+    if (misplaced) throw new ApiError(400, `"${misplaced}" bir yer adı. Konu olarak ne aradığınızı yazın: kafe, pideci, burger.`);
+
+    let centre = { lat: num(body.lat, NaN), lng: num(body.lng, NaN) };
+    let area: Awaited<ReturnType<typeof GeocoderService.locateArea>>;
+    if (place) {
+      area = await GeocoderService.locateArea(place).catch(() => {
+        throw new ApiError(503, 'Harita servisine ulaşılamadı. Birazdan yeniden deneyin.');
+      });
+      if (!area) throw new ApiError(400, `"${place}" haritada bulunamadı.`);
+      centre = { lat: area.lat, lng: area.lng };
+    }
+    if (!(Math.abs(centre.lat) <= 90 && Math.abs(centre.lng) <= 180)) {
+      throw new ApiError(400, 'Bir yer adı ya da geçerli koordinat girin.');
+    }
+
+    const whole = num(body.radius, 2000) === 0;
+    if (whole && !area?.area) throw new ApiError(400, 'Bu yerin sınırı bilinmiyor. Bir yarıçap seçin.');
+    const radius = whole ? areaRadius(area!.area!, centre) : Math.min(50000, Math.max(100, num(body.radius, 2000)));
+    if (radius > 80000) throw new ApiError(400, 'Bu bölge çok büyük. İl yerine ilçe yazın.');
+    const full = body.coverage === 'full' || whole;
+    const cells = full ? planCells(centre, radius, area?.area) : [{ ...centre, radius }];
+
+    if (!(await getQueueStats()).available) throw new ApiError(503, 'Kuyruk kapalı, tarama başlatılamadı.');
+    if (await Scan.exists({ status: 'running' })) {
+      throw new ApiError(409, 'Süren bir tarama var. Bitmesini bekleyin ya da İşler ekranından durdurun.');
+    }
+
+    const scan = await Scan.create({
+      label: place || String(body.label || '').slice(0, 200) || `${centre.lat.toFixed(4)}, ${centre.lng.toFixed(4)}`,
+      keywords,
+      centre: { ...centre, radius },
+      area: area?.area,
+      cells: cells.map((cell) => ({ ...cell, done: 0, hits: 0 })),
+      total: keywords.length * cells.length,
+    });
+    const maxResults = full ? 120 : Math.min(120, Math.max(1, Math.trunc(num(body.max_results, 40))));
+
+    // Topic by topic, so empty cells show themselves early and are skipped.
+    for (const keyword of keywords) {
+      for (let cell = 0; cell < cells.length; cell++) {
+        await enqueueDiscovery({
+          ...cells[cell],
+          keyword,
+          // The district's name steers Google where the map view alone does not.
+          query: place && !full ? `${keyword} ${place}` : keyword,
+          maxResults,
+          provider,
+          force: Boolean(body.force),
+          includePhotos: Boolean(body.include_photos),
+          scanId: String(scan._id),
+          cell,
+        });
+      }
+    }
+    res.status(202).json({ status: 'accepted', data: scanView(scan.toObject()) });
+  });
+
+  /** GET /api/v1/venues/scans - most recent first. */
+  public static listScans = asyncHandler(async (_req: Request, res: Response) => {
+    const scans = await Scan.find().select('-area').sort({ created_at: -1 }).limit(10).lean();
+    res.json({ status: 'success', data: scans.map(scanView) });
+  });
+
+  /** POST /api/v1/venues/scans/:id/cancel - keeps everything found so far. */
+  public static cancelScan = asyncHandler(async (req: Request, res: Response) => {
+    if (!mongoose.isValidObjectId(req.params.id)) throw new ApiError(400, 'Invalid scan id');
+    const scan = await Scan.findOneAndUpdate(
+      { _id: req.params.id, status: 'running' },
+      { $set: { status: 'cancelled', finished_at: new Date() } },
+      { new: true }
+    ).lean();
+    if (!scan) throw new ApiError(404, 'Süren böyle bir tarama yok.');
+    await removeScanSearches(String(scan._id));
+    res.json({ status: 'success', data: scanView(scan) });
+  });
+
   /**
    * POST /api/v1/venues/search
    * GEO or city/keyword scan. Dispatches enrichment to the Redis worker queue
@@ -684,7 +789,7 @@ export class VenueController {
     const stats = await getQueueStats();
     if (!stats.available) throw new ApiError(503, 'Redis queue is not available');
 
-    const job = await getScrapeQueue().getJob(String(req.params.jobId));
+    const job = await findJob(String(req.params.jobId));
     if (!job) throw new ApiError(404, 'Job not found');
 
     res.json({
@@ -917,12 +1022,18 @@ export class VenueController {
   public static listJobs = asyncHandler(async (req: Request, res: Response) => {
     const stats = await getQueueStats();
     if (!stats.available) throw new ApiError(503, 'Redis queue is not available');
-    const queue = getScrapeQueue();
 
     const ids = String(req.query.ids || '').split(',').filter(Boolean).slice(0, 200);
     const jobs = ids.length
-      ? await Promise.all(ids.map((id) => queue.getJob(id)))
-      : await queue.getJobs(['active', 'waiting', 'delayed', 'failed', 'completed'], 0, 40);
+      ? await Promise.all(ids.map((id) => findJob(id)))
+      : (
+          await Promise.all(
+            [getDiscoverQueue(), getScrapeQueue()].map((queue) =>
+              // Finished and running work; a scan's waiting searches would fill the page.
+              queue.getJobs(['active', 'failed', 'completed'], 0, 20)
+            )
+          )
+        ).flat();
 
     const data = await Promise.all(jobs.filter((job): job is Job => Boolean(job)).map(describeJob));
     data.sort((a, b) => b.created_on - a.created_on);

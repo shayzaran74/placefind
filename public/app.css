@@ -124,6 +124,26 @@ td select { margin: 0; padding: .3rem .4rem; font-size: .9rem; min-width: 8.5rem
 .panel details[open] summary { margin-bottom: .6rem; }
 .panel details label + label { margin-top: .75rem; }
 .panel .btn { justify-self: start; }
+.topics { border: 0; padding: 0; margin: 0; min-width: 0; }
+.topics legend { padding: 0; font-size: .9rem; }
+.topic-group { margin-top: .75rem; }
+.topic-head { display: flex; justify-content: space-between; align-items: center; font-size: .9rem; margin-bottom: .4rem; }
+.chips { display: flex; flex-wrap: wrap; gap: .4rem; }
+.panel .chip { position: relative; display: block; margin: 0; }
+.chip input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.chip span { display: block; padding: .35rem .7rem; border-radius: 8px; background: var(--sunken); color: var(--text); font-size: .88rem; }
+.chip input:hover + span { background: var(--line); }
+.chip input:checked + span { background: var(--accent); color: var(--surface); }
+.chip input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.scans { display: grid; gap: .75rem; }
+.scans:not(:empty) { margin-bottom: 1.25rem; }
+.scan { display: grid; gap: .35rem; padding: 1rem 1.25rem; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.scan p { margin: 0; font-size: .92rem; }
+.scan .scan-count { font-size: 1.05rem; }
+.scan-count strong { font-size: 1.5rem; letter-spacing: -.02em; }
+.scan-head { display: flex; flex-wrap: wrap; gap: .4rem .75rem; align-items: center; }
+.scan-head > :last-child { margin-left: auto; font-size: .88rem; }
+.scan progress { width: 100%; height: 6px; accent-color: var(--accent); }
 .form-error { color: var(--danger); font-size: .9rem; }
 
 .stats { display: flex; flex-wrap: wrap; gap: 1rem 2.5rem; margin: .5rem 0 1.25rem; }

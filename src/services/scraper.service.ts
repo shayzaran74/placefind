@@ -70,7 +70,11 @@ export class ScraperService {
     const lastComma = text.lastIndexOf(',');
     const lastDot = text.lastIndexOf('.');
 
-    if (lastComma > lastDot) {
+    if (/^\d{1,3}([.,])\d{3}(\1\d{3})*$/.test(text)) {
+      // One kind of separator before three digits groups thousands: 1.395 is
+      // one thousand three hundred ninety-five lira.
+      text = text.replace(/[.,]/g, '');
+    } else if (lastComma > lastDot) {
       // European format: 1.250,50
       text = text.replace(/\./g, '').replace(',', '.');
     } else if (lastDot > lastComma) {
@@ -1797,8 +1801,8 @@ export class ScraperService {
           if (!categories.length) {
             warnings.push(
               crawl.discovered
-                ? `No menu structure could be extracted from ${crawl.pages.length} page(s).`
-                : 'No menu structure could be extracted from the page.'
+                ? `${crawl.pages.length} sayfada menü bulunamadı.`
+                : 'Sayfada menü bulunamadı.'
             );
           }
         } else {
@@ -1807,11 +1811,11 @@ export class ScraperService {
           categories.push(...cleanedCats);
         }
       } catch (error: any) {
-        warnings.push(`Menu scrape failed: ${error.message}`);
+        warnings.push(`Siteye ulaşılamadı: ${error.message}`);
         console.warn(`[ScraperService] Menu scrape failed for ${menuUrl}: ${error.message}`);
       }
     } else {
-      warnings.push('No menu URL available for this venue.');
+      warnings.push('Web sitesi ya da menü adresi yok.');
     }
 
     // --- Instagram Post Photo Matcher & Direct Fallback ----------------------
@@ -1835,8 +1839,8 @@ export class ScraperService {
           if (instaCats.length) {
             categories.push(...this.cleanAndDeduplicateMenu(instaCats));
             method = 'instagram_posts';
-            // Clear the generic "No menu structure could be extracted" warning since Instagram extraction succeeded
-            const warnIdx = warnings.findIndex((w) => w.includes('No menu structure could be extracted'));
+            // Clear the generic "menü bulunamadı" warning since Instagram extraction succeeded
+            const warnIdx = warnings.findIndex((w) => w.includes('menü bulunamadı'));
             if (warnIdx !== -1) warnings.splice(warnIdx, 1);
           }
         } catch (err: any) {

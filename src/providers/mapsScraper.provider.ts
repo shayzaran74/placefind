@@ -31,6 +31,12 @@ import {
  * interstitial the run aborts with ProviderBlockedError so the registry can
  * fall back to a hosted service and the venue is recorded as captcha_blocked.
  */
+/**
+ * Maps leaks memory on every navigation, and Chromium hands a new tab the old
+ * renderer process, so only a new browser gives the memory back.
+ */
+const PLACES_PER_BROWSER = 8;
+
 export class MapsScraperProvider implements IPlaceProvider {
   public readonly name = 'maps_scraper' as const;
 
@@ -45,18 +51,30 @@ export class MapsScraperProvider implements IPlaceProvider {
     const url = buildSearchUrl(query, params.lat, params.lng, params.radius, config.mapsLocale);
 
     let browser: any;
-    let context: any;
+    let page: any;
+    let opened = 0;
 
-    try {
+    const freshBrowser = async (): Promise<void> => {
+      await browser?.close().catch(() => undefined);
       browser = await launchBrowser();
-      context = await browser.newContext({
+      const context = await browser.newContext({
         userAgent: randomUserAgent(),
         locale: config.mapsLocale === 'en' ? 'en-US' : 'tr-TR',
         viewport: { width: 1440, height: 900 },
         timezoneId: 'Europe/Istanbul',
       });
+      // Only text and links are read; map tiles and photos just cost memory.
+      await context.route('**/*', (route: any) =>
+        ['image', 'media', 'font'].includes(route.request().resourceType())
+          ? route.abort()
+          : route.continue()
+      );
+      page = await context.newPage();
+      opened = 0;
+    };
 
-      const page = await context.newPage();
+    try {
+      await freshBrowser();
       const response = await page.goto(url, {
         waitUntil: 'domcontentloaded',
         timeout: config.scraperTimeoutMs + 15000,
@@ -82,12 +100,15 @@ export class MapsScraperProvider implements IPlaceProvider {
       // An exact business-name match redirects straight to the place page: there
       // is no results feed to scrape, but the venue is already on screen.
       if (page.url().includes('/maps/place/')) {
-        const single = await this.scrapeCurrentPlace(page, page.url());
+        const single = await this.scrapeCurrentPlace(page, page.url()).catch(() => null);
+        const point = single?.geometry?.location;
+        const outside = point && params.accepts && !params.anywhere && !params.accepts(point);
+        if (single && !outside) await params.onPlace?.(single);
         return {
-          places: single ? [single] : [],
+          places: single && !outside ? [single] : [],
           source: 'maps_scraper',
           provider: this.name,
-          warning: single ? undefined : 'Google Maps opened a place page that could not be parsed.',
+          warning: single ? undefined : 'Google Haritalar mekan listesi yerine tek bir yer açtı. Yer adı değil, konu yazın (kafe, pideci).',
         };
       }
 
@@ -97,56 +118,91 @@ export class MapsScraperProvider implements IPlaceProvider {
           places: [],
           source: 'maps_scraper',
           provider: this.name,
-          warning: `Google Maps returned no results for "${query}".`,
+          warning: `Google Haritalar "${query}" için sonuç vermedi.`,
         };
       }
+
+      // The scrolled result list is the heaviest page of all; drop it first.
+      opened = PLACES_PER_BROWSER;
 
       const places: IGooglePlaceRaw[] = [];
       // Allow a little slack so venues right on the boundary are not lost.
       const radiusLimit = params.radius * 1.25;
+      // Google's text search ignores the viewport, so enforce the area here.
+      const accepts = (location?: { lat: number; lng: number }): boolean => {
+        if (!location || params.anywhere) return true;
+        if (params.accepts) return params.accepts(location);
+        return distanceMeters(params.lat, params.lng, location.lat, location.lng) <= radiusLimit;
+      };
       let partial = 0;
+      let dropped = 0;
+      let known = 0;
+      const seen = new Set<string>();
 
-      for (const { href, ariaLabel } of hrefs.slice(0, maxResults)) {
+      for (const { href, ariaLabel } of hrefs) {
+        if (places.length + known >= maxResults) break;
+
+        // The link alone tells who and where: opening a place we would drop or
+        // already have costs ten seconds and a request to Google.
+        const preview = this.placeFromHref(href, ariaLabel);
+        if (preview) {
+          if (seen.has(preview.place_id)) continue;
+          seen.add(preview.place_id);
+          if (parsePlaceHref(href).coords_precise && !accepts(preview.geometry?.location)) {
+            dropped++;
+            continue;
+          }
+          if (await params.isKnown?.(preview.place_id)) {
+            known++;
+            continue;
+          }
+        }
+        if (await params.shouldStop?.()) break;
+
         // Pace navigations so we look like a person, not a crawler.
         await sleep(randomDelayMs());
 
+        let place: IGooglePlaceRaw | null = null;
+        if (opened >= PLACES_PER_BROWSER) await freshBrowser();
+        opened++;
         try {
-          const place = await this.scrapePlace(page, href, ariaLabel);
-          if (place) places.push(place);
+          place = await this.scrapePlace(page, href, ariaLabel).catch(async (error: any) => {
+            if (error instanceof ProviderBlockedError) throw error;
+            // A crashed tab fails every later place too, so retry in a new browser.
+            await freshBrowser();
+            opened++;
+            return this.scrapePlace(page, href, ariaLabel);
+          });
         } catch (error: any) {
           if (error instanceof ProviderBlockedError) throw error;
 
           // Detail panel failed - keep the row using what the link already told
           // us (name, coordinates, identifiers) instead of losing the venue.
-          const fallback = this.placeFromHref(href, ariaLabel);
-          if (fallback) {
-            partial++;
-            places.push(fallback);
-          }
-          console.warn(`[MapsScraper] Detail scrape failed for "${ariaLabel}": ${error.message}`);
+          place = preview;
+          if (place) partial++;
+          console.warn(`[MapsScraper] Detail scrape failed for "${ariaLabel}": ${String(error.message).split('\n')[0].slice(0, 160)}`);
         }
+        if (!place) continue;
+        if (!accepts(place.geometry?.location)) {
+          dropped++;
+          continue;
+        }
+        places.push(place);
+        await params.onPlace?.(place);
       }
 
-      // Google's text search ignores the viewport, so enforce the radius here.
-      const withinRadius = places.filter((place) => {
-        const location = place.geometry?.location;
-        if (!location || params.anywhere) return true;
-        return distanceMeters(params.lat, params.lng, location.lat, location.lng) <= radiusLimit;
-      });
-
-      const dropped = places.length - withinRadius.length;
       const notes: string[] = [];
-      if (partial) notes.push(`${partial} of ${places.length} rows have link-level data only`);
-      if (dropped) notes.push(`${dropped} results outside the ${params.radius}m radius were dropped`);
+      if (partial) notes.push(`${partial} mekanın ayrıntısı okunamadı`);
+      if (dropped) notes.push(`${dropped} sonuç seçilen bölgenin dışında kaldı`);
 
       return {
-        places: withinRadius,
+        places,
+        known,
         source: 'maps_scraper',
         provider: this.name,
         warning: notes.length ? notes.join('; ') : undefined,
       };
     } finally {
-      await context?.close().catch(() => undefined);
       await browser?.close().catch(() => undefined);
     }
   }

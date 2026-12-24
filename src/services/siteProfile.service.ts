@@ -143,10 +143,12 @@ export class SiteProfileService {
 
     const companyBlock = this.clean(
       $('[class*="company-name"], [class*="restaurant-name"], [class*="firma-ad"], [itemprop="name"]')
+        // An FAQ marks each question up as itemprop="name" too.
+        .filter((_, el) => !$(el).closest('[itemtype*="Question"], [itemtype*="Product"]').length)
         .first()
         .text()
     );
-    if (companyBlock && companyBlock.length <= 120) return companyBlock;
+    if (companyBlock && !companyBlock.endsWith('?') && companyBlock.length <= 120) return companyBlock;
 
     return (
       this.cleanTitle($('meta[name="twitter:title"]').attr('content')) ||

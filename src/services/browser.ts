@@ -66,6 +66,11 @@ export async function launchBrowser(): Promise<any> {
       '--no-sandbox',
       '--disable-dev-shm-usage',
       '--disable-blink-features=AutomationControlled',
+      // Newer Chromium refuses http-only sites (ERR_BLOCKED_BY_CLIENT), which
+      // many small venues still run. This list replaces Playwright's own, so
+      // it repeats the entries of it that matter here.
+      '--disable-features=HttpsUpgrades,HttpsFirstBalancedMode,HttpsFirstBalancedModeAutoEnable,HttpsFirstModeV2,' +
+        'Translate,MediaRouter,DialMediaRouteProvider,OptimizationHints,PaintHolding,ThirdPartyStoragePartitioning',
       ...(config.allowPrivateHosts ? [] : [`--host-resolver-rules=${PRIVATE_HOST_RULES}`]),
     ],
     ...(executablePath ? { executablePath } : {}),

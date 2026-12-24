@@ -116,7 +116,7 @@ function venueRow(venue) {
     <td><span class="score ${score >= 70 ? 'hot' : score >= 45 ? 'warm' : ''}" title="${esc((venue.lead?.reasons || []).map((r) => REASONS[r]).join(', '))}">${score}</span></td>
     <td class="hide-sm nowrap">${venue.rating ? `${number.format(venue.rating)} <span class="sub">${number.format(venue.user_ratings_total || 0)} yorum</span>` : '<span class="muted">Yok</span>'}</td>
     <td class="hide-sm">${presence.has_qr_menu ? `<span class="tag">${esc(presence.qr_menu_provider || 'Var')}</span>` : '<span class="muted">Yok</span>'}</td>
-    <td class="hide-sm nowrap">${venue.menu?.item_count ? `${number.format(venue.menu.item_count)} ürün` : '<span class="muted">Yok</span>'}</td>
+    <td class="hide-sm nowrap">${venue.menu?.item_count ? `${number.format(venue.menu.item_count)} ürün` : ['queued', 'processing'].includes(venue.enrichment?.status) ? '<span class="muted">İnceleniyor</span>' : '<span class="muted">Yok</span>'}</td>
     <td class="hide-sm nowrap">${contacts.phone_numbers?.[0] ? `<a href="tel:${esc(contacts.phone_numbers[0])}">${esc(contacts.phone_numbers[0])}</a>` : ''}
       ${contacts.emails?.[0] ? `<span class="sub">${esc(contacts.emails[0])}</span>` : ''}
       ${!contacts.phone_numbers?.length && !contacts.emails?.length ? '<span class="muted">Yok</span>' : ''}</td>
@@ -498,7 +498,7 @@ function track(label, ids) {
   setTimeout(tick, 1000);
 }
 
-const JOB_STATE = { completed: ['Tamamlandı', 'good'], failed: ['Hata', 'bad'], active: ['Çalışıyor', 'warn'], waiting: ['Sırada', ''], delayed: ['Bekliyor', ''] };
+const JOB_STATE = { completed: ['Tamamlandı', 'good'], failed: ['Hata', 'bad'], active: ['Çalışıyor', 'warn'], waiting: ['Sırada', ''], prioritized: ['Sırada', ''], delayed: ['Bekliyor', ''] };
 async function loadJobs() {
   try {
     const { data, queue } = await api('/venues/jobs');
@@ -510,7 +510,7 @@ async function loadJobs() {
         const result = job.result || {};
         const outcome = job.state === 'failed' ? job.failed_reason
           : job.state !== 'completed' ? ''
-          : job.kind === 'discovery' ? `${result.discovered} mekan bulundu`
+          : job.kind === 'discovery' ? (result.skipped ? 'Atlandı' : `${result.discovered} yeni${result.known ? `, ${result.known} kayıtlı` : ''}`)
           : result.skipped ? 'Zaten kayıtlı'
           : `${result.pages_crawled || 0} sayfa, ${result.images_converted || 0} görsel`;
         return `<tr><td><strong>${esc(job.label)}</strong><span class="sub">${job.kind === 'discovery' ? 'Bölge taraması' : 'Mekan inceleme'}</span></td>
@@ -537,30 +537,116 @@ function onSubmit(form, handler) {
   });
 }
 
+const TOPICS = {
+  'Yeme içme': ['restoran', 'kafe', 'kahvaltı', 'kebap', 'döner', 'pide lahmacun', 'burger', 'pizza', 'köfte', 'tavuk',
+    'çiğ köfte', 'balık restoranı', 'ev yemekleri', 'steakhouse', 'uzak doğu mutfağı', 'vegan restoran', 'tatlıcı', 'pastane',
+    'fırın', 'dondurmacı', 'kahveci', 'çay bahçesi', 'bar pub', 'meyhane'],
+  'Diğer işletmeler': ['otel', 'market', 'kasap', 'şarküteri', 'kuruyemiş', 'kuaför', 'güzellik salonu', 'spor salonu',
+    'düğün salonu', 'çiçekçi', 'eczane', 'veteriner'],
+};
+$('#topics').innerHTML = Object.entries(TOPICS).map(([group, words], index) => `<div class="topic-group">
+  <div class="topic-head"><strong>${group}</strong><button type="button" class="link" data-all="${index}">Hepsini seç</button></div>
+  <div class="chips">${words.map((word) => `<label class="chip"><input type="checkbox" name="topic" value="${word}" data-group="${index}"${word === 'restoran' || word === 'kafe' ? ' checked' : ''}><span>${word}</span></label>`).join('')}</div></div>`).join('');
+
 const scanForm = $('#scanForm');
-scanForm.elements.preset.addEventListener('change', ({ target }) => {
-  $('#placeField').hidden = target.value !== 'text';
-  $('#coordFields').hidden = target.value !== 'coords';
-});
-onSubmit(scanForm, async (data) => {
-  const body = {
-    keyword: data.keyword.trim(), radius: Number(data.radius), max_results: Number(data.max_results),
-    provider: data.provider || undefined, force: Boolean(data.force), include_photos: Boolean(data.include_photos),
-  };
-  let where = scanForm.elements.preset.selectedOptions[0].text;
-  if (data.preset === 'text') {
-    where = data.place.trim();
-    if (!where) throw new Error('Aranacak yeri yazın.');
-    body.city = where;
-  } else {
-    const [lat, lng] = data.preset === 'coords' ? [data.lat, data.lng] : data.preset.split(',');
-    if (!lat || !lng) throw new Error('Enlem ve boylamı girin.');
-    Object.assign(body, { lat: Number(lat), lng: Number(lng) });
+function syncScanForm() {
+  const { radius, coverage } = scanForm.elements;
+  const whole = radius.value === '0';
+  if (whole) coverage.value = 'full';
+  coverage.disabled = whole;
+  $('#maxField').hidden = coverage.value === 'full';
+  const count = $$('[name=topic]:checked', scanForm).length + list(scanForm.elements.extra.value).length;
+  $('#topicCount').textContent = `${count} seçili`;
+  $('#scanHint').textContent = coverage.value === 'full'
+    ? 'Tam tarama bölgeyi parçalara ayırıp her konuyu her parçada arar. Saatler sürebilir; sekmeyi kapatsanız da sunucuda devam eder.'
+    : '';
+  for (const button of $$('[data-all]', scanForm)) {
+    const boxes = $$(`[data-group="${button.dataset.all}"]`, scanForm);
+    button.textContent = boxes.every((box) => box.checked) ? 'Seçimi kaldır' : 'Hepsini seç';
   }
-  const result = await api('/venues/search', { method: 'POST', body });
-  if (result.job_id) track(`${body.keyword}, ${where}`, [result.job_id]);
-  else toast(`${result.count} mekan işlendi`);
+}
+scanForm.addEventListener('input', syncScanForm);
+scanForm.addEventListener('click', ({ target }) => {
+  if (target.dataset.all === undefined) return;
+  const boxes = $$(`[data-group="${target.dataset.all}"]`, scanForm);
+  const value = !boxes.every((box) => box.checked);
+  boxes.forEach((box) => { box.checked = value; });
+  syncScanForm();
+});
+scanForm.elements.point.addEventListener('input', ({ target }) => { scanForm.elements.place.required = !target.value.trim(); });
+onSubmit(scanForm, async (data) => {
+  const keywords = [...$$('[name=topic]:checked', scanForm).map((box) => box.value), ...list(data.extra)];
+  if (!keywords.length) throw new Error('En az bir konu seçin.');
+  const body = {
+    keywords, radius: Number(data.radius), coverage: scanForm.elements.coverage.value,
+    max_results: Number(data.max_results) || undefined, provider: data.provider || undefined,
+    force: Boolean(data.force), include_photos: Boolean(data.include_photos),
+  };
+  if (data.point.trim()) {
+    const [lat, lng] = data.point.split(/[,\s]+/).map(Number);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw new Error('Koordinatı "39.9208, 32.8541" biçiminde yazın.');
+    Object.assign(body, { lat, lng });
+  } else body.place = data.place.trim();
+  const { data: scan } = await api('/venues/scans', { method: 'POST', body });
+  toast(`${scan.label} taraması başladı: ${number.format(scan.total)} arama`);
+  await loadScans();
   location.hash = 'mekanlar';
+});
+
+// ── Taramalar ────────────────────────────────────────────────────────────────
+const SCAN_STATE = { running: ['Sürüyor', 'warn'], completed: ['Tamamlandı', 'good'], cancelled: ['Durduruldu', ''], blocked: ['Google engelledi', 'bad'] };
+let scanTimer;
+let scanFound = -1;
+const ago = (value) => {
+  const seconds = Math.max(0, Math.round((Date.now() - new Date(value)) / 1000));
+  return seconds < 60 ? `${seconds} saniye önce` : `${Math.round(seconds / 60)} dakika önce`;
+};
+function scanCard(scan) {
+  const [text, tone] = SCAN_STATE[scan.status];
+  const current = scan.keywords[Math.min(scan.keywords.length - 1, Math.floor(scan.done / scan.cell_count))];
+  const topics = scan.keywords.length > 4 ? `${scan.keywords.slice(0, 4).join(', ')} ve ${scan.keywords.length - 4} konu daha` : scan.keywords.join(', ');
+  return `<article class="scan">
+    <div class="scan-head"><strong>${esc(scan.label)}</strong><span class="tag ${tone}">${text}</span>
+      ${scan.status === 'running' ? `<button type="button" class="link" data-cancel="${scan._id}">Durdur</button>` : `<span class="muted">${esc(date(scan.created_at))}</span>`}</div>
+    <p class="scan-count"><strong>${number.format(scan.found)}</strong> yeni mekan bulundu, ${number.format(scan.enriched)} tanesi incelendi</p>
+    ${scan.status === 'running' ? `<p>Şu an aranan: <strong>${esc(current)}</strong> · son hareket ${ago(scan.updated_at)}</p>
+    <progress value="${scan.done}" max="${scan.total}" aria-label="Tamamlanan arama"></progress>
+    <p class="muted">${number.format(scan.done)} / ${number.format(scan.total)} arama bitti. Bir arama 10 dakikayı bulabilir; mekanlar bu sırada listeye düşmeye devam eder.</p>`
+      : `<p class="muted">${esc(topics)} · ${number.format(scan.done)} / ${number.format(scan.total)} arama</p>`}
+    ${scan.failed ? `<p class="muted">${number.format(scan.failed)} arama başarısız</p>` : ''}
+    ${scan.status === 'blocked' ? '<p class="notice">Google bu sunucudan gelen aramaları geçici olarak engelledi. Bulunanlar kaydedildi. Birkaç saat sonra aynı taramayı yeniden başlatın; kayıtlı mekanlar atlanır.</p>'
+      : scan.failed && scan.last_error ? `<p class="muted">Son hata: ${esc(scan.last_error)}</p>` : ''}
+  </article>`;
+}
+async function loadScans() {
+  clearTimeout(scanTimer);
+  let busy = false;
+  try {
+    const { data } = await api('/venues/scans');
+    const running = data.filter((scan) => scan.status === 'running');
+    busy = running.length > 0 || data.some((scan) => scan.enriched < scan.found && Date.now() - new Date(scan.updated_at) < 600000);
+    for (const host of $$('[data-scans]')) {
+      host.innerHTML = (host.dataset.scans === 'all' ? data : running).map(scanCard).join('');
+    }
+    // Show new rows as they arrive, unless the operator is busy in the table.
+    const found = data.reduce((sum, scan) => sum + scan.found + scan.enriched, 0);
+    const idle = !state.selected.size && !$('#venues').contains(document.activeElement);
+    if (found !== scanFound && idle && !$('#view-mekanlar').hidden) {
+      if (scanFound >= 0) refreshAll();
+      scanFound = found;
+    }
+  } catch { /* the health line already reports an unreachable server */ }
+  scanTimer = setTimeout(loadScans, busy ? 8000 : 30000);
+}
+document.addEventListener('click', async ({ target }) => {
+  const id = target.dataset?.cancel;
+  if (!id) return;
+  target.disabled = true;
+  try {
+    await api(`/venues/scans/${id}/cancel`, { method: 'POST', body: {} });
+    toast('Tarama durduruldu. Bulunan mekanlar duruyor.');
+  } catch (error) { fail(error); }
+  loadScans();
 });
 
 onSubmit($('#ingestForm'), async (data) => {
@@ -665,6 +751,11 @@ async function loadHealth() {
   const node = $('#health');
   try {
     const status = await api('/status');
+    const names = { outscraper: 'Outscraper', apify: 'Apify', places_api: 'Places API' };
+    const sources = scanForm.elements.provider;
+    for (const { provider, configured } of status.providers.available) {
+      if (configured && names[provider] && !$(`[value="${provider}"]`, sources)) sources.add(new Option(names[provider], provider));
+    }
     const problems = [];
     if (status.redis_state !== 'connected') problems.push('Kuyruk kapalı');
     if (!status.image_pipeline.writable) problems.push('Görsel klasörü yazılamıyor');
@@ -683,7 +774,9 @@ const crmChoices = Object.entries(CRM).map(([key, text]) => `<option value="${ke
 filters.elements.crm_status.insertAdjacentHTML('beforeend', crmChoices);
 $('#bulkStatus').insertAdjacentHTML('beforeend', crmChoices);
 renderSegments();
+syncScanForm();
 route();
+loadScans();
 loadHealth();
 setInterval(loadHealth, 30000);
 try {

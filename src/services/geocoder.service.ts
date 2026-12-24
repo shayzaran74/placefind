@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { sleep } from './browser';
+import { Area } from './scanPlan';
 
 export interface IGeocodeQuery {
   address?: string;
@@ -52,6 +53,40 @@ export class GeocoderService {
       if (point) return { ...point, precision };
     }
     return undefined;
+  }
+
+  /**
+   * Centre of a place and, when OpenStreetMap has one, its outline. A district
+   * is not a circle: without the outline a scan of Çankaya returns Altındağ.
+   */
+  public static async locateArea(
+    place: string
+  ): Promise<{ lat: number; lng: number; area?: Area } | undefined> {
+    const run = this.queue.then(async () => {
+      const response = await axios.get('https://nominatim.openstreetmap.org/search', {
+        params: {
+          q: place, format: 'json', limit: 5, countrycodes: 'tr',
+          polygon_geojson: 1, polygon_threshold: 0.001,
+        },
+        headers: { 'User-Agent': 'PlaceFindSaaS/1.0 (Venue Intelligence Platform)' },
+        timeout: 15000,
+      });
+      const rows: any[] = Array.isArray(response.data) ? response.data : [];
+      const outlined = rows.find(
+        (row) => row.class === 'boundary' && /Polygon$/.test(row.geojson?.type || '')
+      );
+      // The town's own point is its centre of life; an outline's is mere geometry.
+      const row = rows.find((entry) => entry.class === 'place') || outlined || rows[0];
+      if (!row) return undefined;
+      const { type, coordinates } = outlined?.geojson || {};
+      return {
+        lat: parseFloat(row.lat),
+        lng: parseFloat(row.lon),
+        area: type === 'Polygon' ? [coordinates] : type === 'MultiPolygon' ? coordinates : undefined,
+      };
+    });
+    this.queue = run.catch(() => undefined).then(() => sleep(1100));
+    return run;
   }
 
   private static async lookup(q: string): Promise<{ lat: number; lng: number } | null> {

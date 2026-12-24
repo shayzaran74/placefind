@@ -4,6 +4,8 @@ import helmet from 'helmet';
 import compression from 'compression';
 import rateLimit from 'express-rate-limit';
 import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { config } from './config';
 import venueRoutes from './routes/venue.routes';
@@ -17,6 +19,7 @@ import { closeRedis } from './queue/connection';
 import { GooglePlacesService } from './services/googlePlaces.service';
 import { providerStatus } from './providers';
 import { scoreLead } from './services/leadScore';
+import { repairStoredVenues } from './services/repair';
 import { ImageService } from './services/image.service';
 
 const app = express();
@@ -81,8 +84,19 @@ app.use((req, _res, next) => {
   next();
 });
 
-// Serve the static dashboard
-app.use(express.static(path.join(__dirname, '../public')));
+// Serve the static dashboard. Cloudflare lets browsers keep scripts for hours,
+// so each release needs new asset addresses or old code meets the new page.
+const publicDir = path.join(__dirname, '../public');
+const indexHtml = fs
+  .readFileSync(path.join(publicDir, 'index.html'), 'utf8')
+  .replace(/"\/(app\.(?:js|css))"/g, (_match, file: string) => {
+    const hash = crypto.createHash('sha1').update(fs.readFileSync(path.join(publicDir, file))).digest('hex');
+    return `"/${file}?v=${hash.slice(0, 10)}"`;
+  });
+app.get(['/', '/index.html'], (_req, res) => {
+  res.set('Cache-Control', 'no-cache').type('html').send(indexHtml);
+});
+app.use(express.static(publicDir, { index: false }));
 
 // Throttle the API surface only; static assets stay unmetered.
 app.use(
@@ -180,6 +194,9 @@ async function connectMongoDB(): Promise<void> {
     );
     console.log(`[MongoDB] Scored ${unscored.length} existing venues.`);
   }
+
+  const repaired = await repairStoredVenues();
+  if (repaired) console.log(`[MongoDB] Repaired ${repaired} stored venues.`);
 }
 
 async function bootstrap(): Promise<void> {

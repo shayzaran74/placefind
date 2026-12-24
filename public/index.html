@@ -97,6 +97,7 @@
         <button type="button" class="link" data-bulk="clear">Seçimi bırak</button>
       </div>
 
+      <div class="scans" data-scans="running"></div>
       <div id="venues" aria-live="polite"></div>
       <nav id="pager" class="pager" aria-label="Sayfalar"></nav>
     </section>
@@ -104,50 +105,47 @@
     <!-- Veri topla -->
     <section id="view-topla" class="view" hidden>
       <div class="head"><h1>Veri topla</h1></div>
+      <div class="scans" data-scans="running" aria-live="polite"></div>
       <div class="two">
         <form id="scanForm" class="panel">
           <h2>Bölge tara</h2>
-          <p class="muted">Google Haritalar'da arar; bulunan her mekanın sitesini, iletişim bilgilerini ve menüsünü inceler.</p>
-          <label>Ne arıyorsunuz?<input name="keyword" value="kafe" required placeholder="kafe, pideci, burger"></label>
+          <p class="muted">Google Haritalar'da arar. Mekanlar bulundukça listeye düşer, ardından siteleri ve menüleri incelenir.</p>
+          <label>Bölge<input name="place" required value="Çankaya, Ankara" placeholder="İlçe, il" list="places" autocomplete="off"></label>
+          <datalist id="places">
+            <option value="Çankaya, Ankara"><option value="Yenimahalle, Ankara"><option value="Keçiören, Ankara">
+            <option value="Etimesgut, Ankara"><option value="Kadıköy, İstanbul"><option value="Beşiktaş, İstanbul">
+            <option value="Beyoğlu, İstanbul"><option value="Konak, İzmir"><option value="Bornova, İzmir">
+            <option value="Muratpaşa, Antalya"><option value="Defne, Hatay"><option value="Antakya, Hatay">
+          </datalist>
           <div class="row">
-            <label class="grow">Bölge
-              <select name="preset">
-                <option value="40.9876,29.0234">Kadıköy, İstanbul</option>
-                <option value="41.0789,29.0432">Bebek, İstanbul</option>
-                <option value="41.0256,28.9744">Karaköy, İstanbul</option>
-                <option value="38.4237,27.1428">Alsancak, İzmir</option>
-                <option value="39.9208,32.8541">Kızılay, Ankara</option>
-                <option value="36.8969,30.7133">Muratpaşa, Antalya</option>
-                <option value="text">Başka bir yer yazacağım</option>
-                <option value="coords">Koordinat gireceğim</option>
-              </select>
-            </label>
-            <label>Yarıçap
+            <label class="grow">Alan
               <select name="radius">
-                <option value="500">500 m</option><option value="1000">1 km</option>
-                <option value="2000" selected>2 km</option><option value="5000">5 km</option>
-                <option value="10000">10 km</option>
+                <option value="0">İlçenin tamamı</option>
+                <option value="1000">Merkezden 1 km</option><option value="2000" selected>Merkezden 2 km</option>
+                <option value="5000">Merkezden 5 km</option><option value="10000">Merkezden 10 km</option>
+              </select>
+            </label>
+            <label class="grow">Kapsam
+              <select name="coverage">
+                <option value="quick">Hızlı: öne çıkanlar</option>
+                <option value="full">Tam: parça parça, eksiksiz</option>
               </select>
             </label>
           </div>
-          <label id="placeField" hidden>Yer<input name="place" placeholder="Bornova, İzmir"></label>
-          <div id="coordFields" class="row" hidden>
-            <label class="grow">Enlem<input name="lat" type="number" step="any" min="-90" max="90"></label>
-            <label class="grow">Boylam<input name="lng" type="number" step="any" min="-180" max="180"></label>
-          </div>
-          <label>En fazla kaç mekan?<input name="max_results" type="number" min="1" max="120" value="20" required></label>
+          <fieldset class="topics">
+            <legend>Konular <span id="topicCount" class="muted"></span></legend>
+            <div id="topics"></div>
+          </fieldset>
+          <label>Başka konular, virgülle<input name="extra" placeholder="glutensiz, kokoreç"></label>
           <details>
             <summary>Gelişmiş</summary>
-            <label>Veri kaynağı
-              <select name="provider">
-                <option value="">Otomatik</option><option value="maps_scraper">Google Haritalar (ücretsiz)</option>
-                <option value="outscraper">Outscraper</option><option value="apify">Apify</option>
-                <option value="places_api">Places API</option>
-              </select>
-            </label>
-            <label class="check"><input type="checkbox" name="include_photos"> Mekan fotoğraflarını da indir</label>
-            <label class="check"><input type="checkbox" name="force"> Kayıtlı mekanları yeniden tara</label>
+            <label id="maxField">Konu başına en fazla mekan<input name="max_results" type="number" min="1" max="120" value="40"></label>
+            <label>Koordinat, bölge adı yerine<input name="point" placeholder="39.9208, 32.8541"></label>
+            <label>Veri kaynağı<select name="provider"><option value="">Otomatik</option></select></label>
+            <label class="check"><input type="checkbox" name="include_photos" checked> Mekan fotoğrafını da indir</label>
+            <label class="check"><input type="checkbox" name="force"> Kayıtlı mekanları da yeniden tara</label>
           </details>
+          <p id="scanHint" class="muted"></p>
           <p class="form-error" role="alert" hidden></p>
           <button class="btn primary">Taramayı başlat</button>
         </form>
@@ -206,7 +204,8 @@
     <!-- İşler -->
     <section id="view-isler" class="view" hidden>
       <div class="head"><h1>İşler</h1><p id="jobSummary" class="muted"></p></div>
-      <div id="jobs" aria-live="polite"></div>
+      <div class="scans" data-scans="all" aria-live="polite"></div>
+      <div id="jobs"></div>
     </section>
   </main>
 

@@ -5,6 +5,9 @@ const router = Router();
 
 // Collection-level scanning & querying
 router.post('/search', VenueController.searchAndEnrichVenues);
+router.post('/scans', VenueController.startScan);
+router.get('/scans', VenueController.listScans);
+router.post('/scans/:id/cancel', VenueController.cancelScan);
 router.post('/ingest', VenueController.ingestUrls);
 router.post('/within', VenueController.findWithin);
 router.get('/nearby', VenueController.findNearby);

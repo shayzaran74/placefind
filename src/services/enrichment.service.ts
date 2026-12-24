@@ -9,7 +9,7 @@ import { GeocoderService } from './geocoder.service';
 import { scoreLead } from './leadScore';
 import { config } from '../config';
 
-const SOCIAL_SITE = /^https?:\/\/([\w-]+\.)*(instagram|facebook|linktr|tiktok)\.(com|ee)(\/|$)/i;
+import { isListingSite, isMarketplace, isSearchPage, listingContacts, splitUnpricedMenu } from './dataQuality';
 
 export interface IEnrichOptions {
   /** Provider that produced the place row, used for details/photo handling. */
@@ -48,6 +48,43 @@ export interface IEnrichReport {
  * the Redis-backed scraper workers so behaviour cannot drift between them.
  */
 export class EnrichmentService {
+  /** Stores a discovery row straight away; its audit fills in the rest later. */
+  public static async storeDiscovered(place: IGooglePlaceRaw, source: DataSource, provider: string): Promise<void> {
+    const parsed = GooglePlacesService.parseAddress(place);
+    const parts = { ...parseTurkishAddress(place.formatted_address), ...place.address_parts };
+    const point = place.geometry?.location;
+    const phone = place.international_phone_number || place.formatted_phone_number;
+    const row: any = {
+      name: place.name,
+      primary_type: place.types?.[0] || 'restaurant',
+      categories: place.categories,
+      rating: place.rating,
+      user_ratings_total: place.user_ratings_total,
+      address: { ...parts, formatted: parsed.formatted || place.vicinity || place.name },
+      ...(point ? { location: { type: 'Point', coordinates: [point.lng, point.lat] }, location_precision: 'exact' } : {}),
+      contacts: {
+        phone_numbers: phone ? [ScannerService.normalizePhone(phone) || phone] : [],
+        emails: [],
+        website_url: place.website,
+      },
+      digital_presence: { has_website: Boolean(place.website) && !isListingSite(place.website) },
+      opening_hours: place.opening_hours,
+      source_ids: place.source_ids,
+      data_source: source,
+      provider,
+      enrichment: { status: 'queued' },
+    };
+    // No QR/ordering verdict yet, so score only what is known.
+    row.lead = scoreLead({
+      ...row, digital_presence: { ...row.digital_presence, has_qr_menu: true, supports_online_ordering: true },
+    });
+    await Venue.updateOne(
+      { google_place_id: place.place_id },
+      { $setOnInsert: row },
+      { upsert: true, setDefaultsOnInsert: true }
+    );
+  }
+
   public static async enrichPlace(
     place: IGooglePlaceRaw,
     source: DataSource,
@@ -56,7 +93,8 @@ export class EnrichmentService {
     const warnings: string[] = [];
     const existing = await Venue.findOne({ google_place_id: place.place_id });
 
-    if (existing && !options.force) {
+    // A discovery stub has never been audited; only a finished audit is skipped.
+    if (existing?.enrichment?.last_run_at && !options.force) {
       return {
         place_id: place.place_id,
         venue_id: String(existing._id),
@@ -81,7 +119,13 @@ export class EnrichmentService {
 
     // 2. Website audit: contacts, socials, QR menu, ordering channels
     const website = details.website || existing?.contacts?.website_url;
-    const scan = await ScannerService.scanWebsite(website);
+    const readable = isSearchPage(website) ? undefined : website;
+    const scan = await ScannerService.scanWebsite(readable);
+    if (isMarketplace(website)) {
+      scan.phone_numbers = [];
+      scan.emails = listingContacts(scan.emails);
+      scan.social_media = {};
+    }
     if (scan.error) warnings.push(`scan: ${scan.error}`);
 
     // The venue's own page is a first-class source: it states the address it
@@ -92,7 +136,7 @@ export class EnrichmentService {
     // 3. Menu scrape (entry page + its section pages) + WebP conversion
     const menu = await ScraperService.scrapeAndExtractMenu(
       details.name,
-      scan.qr_menu_url || (scan.error && existing?.digital_presence?.qr_menu_url) || website,
+      scan.qr_menu_url || (scan.error && existing?.digital_presence?.qr_menu_url) || readable,
       // Only mock venues may fall back to the sample menu.
       source === 'mock',
       {
@@ -101,6 +145,16 @@ export class EnrichmentService {
       }
     );
     if (menu.warning) warnings.push(`menu: ${menu.warning}`);
+
+    // An address the operator typed in is a menu because they said so; a site
+    // Google linked to has to prove it.
+    let socialPhotos: IVenueDocument['photos'] = [];
+    if (source !== 'web_menu' && source !== 'mock' && menu.categories.length) {
+      const split = splitUnpricedMenu(menu.categories, menu.extraction_method === 'instagram_posts');
+      menu.categories = split.categories;
+      socialPhotos = split.photos;
+      if (!split.categories.length) warnings.push('menu: Sitede fiyatlı bir menü bulunamadı.');
+    }
 
     let imagesConverted = menu.images_converted;
     let bytesSaved = menu.bytes_saved;
@@ -141,6 +195,8 @@ export class EnrichmentService {
         }
       });
     }
+
+    if (!photos.length) photos.push(...socialPhotos);
 
     // 5. Address: Places API gives address_components; scrapers give a single
     //    formatted string, so fall back to parsing it.
@@ -221,6 +277,10 @@ export class EnrichmentService {
     const keepMenu = !menu.categories.length && Boolean(previous?.menu?.categories?.length);
     if (keepMenu) warnings.push('menu: nothing extracted this time; the previous menu was kept');
 
+    // A refresh carries no address of its own, only what the site prints. That
+    // may fill a gap but not replace the address Google gave this venue.
+    const keepAddress = isPartialRow && source !== 'web_menu' && Boolean(keptAddress?.city);
+
     const payload: any = {
       google_place_id: details.place_id,
       name,
@@ -237,7 +297,7 @@ export class EnrichmentService {
             location_precision: precision,
           }
         : {}),
-      address: {
+      address: keepAddress ? keptAddress : {
         formatted: address.formatted || details.vicinity || keptAddress?.formatted || name,
         country: address.country || keptAddress?.country,
         city: address.city || keptAddress?.city,
@@ -256,7 +316,7 @@ export class EnrichmentService {
         ? previous.digital_presence
         : {
         // Many venues list an Instagram page as their site; that is not one.
-        has_website: Boolean(website) && !SOCIAL_SITE.test(website!),
+        has_website: Boolean(website) && !isListingSite(website),
         has_qr_menu: scan.has_qr_menu,
         qr_menu_provider: scan.qr_menu_provider,
         qr_menu_url: scan.qr_menu_url,
@@ -315,7 +375,7 @@ export class EnrichmentService {
       place_id: details.place_id,
       venue_id: String(venue._id),
       name: venue.name,
-      created: !existing,
+      created: !existing?.enrichment?.last_run_at,
       skipped: false,
       images_converted: imagesConverted,
       bytes_saved: bytesSaved,

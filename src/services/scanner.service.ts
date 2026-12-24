@@ -104,6 +104,7 @@ export class ScannerService {
     const [localPart] = email.split('@');
     // Hash-like local parts (Sentry DSNs, build ids) are not mailboxes.
     if (/^[0-9a-f]{16,}$/.test(localPart)) return false;
+    if (/^(ornek|örnek|example|sample|yourname|youremail|your-?mail|adiniz|adsoyad|isim)$/.test(localPart)) return false;
     if (/^(noreply|no-reply|donotreply|do-not-reply)$/.test(localPart)) return false;
 
     return true;
@@ -230,7 +231,7 @@ export class ScannerService {
     // Platform boilerplate (facebook.com/help, instagram.com/accounts, share
     // and intent links) is not the venue's profile.
     const genericSocialPath =
-      /\/(help|privacy|policies?|policy|terms|about|legal|login|signup|accounts?|sharer?|share|intent|explore|developers?|business|pages?\/create)(\/|$|\?)/i;
+      /\/(p|reel|reels|stories|help|privacy|policies?|policy|terms|about|legal|login|signup|accounts?|sharer?|share|intent|explore|developers?|business|pages?\/create)(\/|$|\?)/i;
 
     const socialMedia: IScanAuditResult['social_media'] = {};
     for (const { key, pattern } of this.socialPatterns) {

@@ -28,10 +28,20 @@ export interface IProviderSearchParams {
   maxResults?: number;
   /** The query names its own place, so lat/lng/radius must not filter results. */
   anywhere?: boolean;
+  /** Overrides the radius test: is this position part of the scanned area? */
+  accepts?(point: { lat: number; lng: number }): boolean;
+  /** Places already on file; their detail page is not visited again. */
+  isKnown?(placeId: string): Promise<boolean>;
+  /** Called as each place is read, so nothing waits for the whole search. */
+  onPlace?(place: IGooglePlaceRaw): Promise<void>;
+  /** Polled between places; true ends the search early. */
+  shouldStop?(): Promise<boolean>;
 }
 
 export interface IProviderResult {
   places: IGooglePlaceRaw[];
+  /** Results skipped because isKnown() recognised them. */
+  known?: number;
   source: DataSource;
   provider: ProviderName;
   /** True when every candidate provider was blocked or unavailable. */

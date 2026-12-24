@@ -26,7 +26,14 @@ import { MenuCrawlerService } from '../src/services/menuCrawler.service';
 import { ImageService } from '../src/services/image.service';
 import { ExporterService } from '../src/services/exporter.service';
 import { isForbiddenHostname, isPrivateIp, assertPublicUrl } from '../src/services/netGuard';
-import { enqueueScrape, getScrapeQueue } from '../src/queue/scrape.queue';
+import { enqueueScrape, getScrapeQueue, getDiscoverQueue } from '../src/queue/scrape.queue';
+
+import { ScraperService } from '../src/services/scraper.service';
+import { Scan } from '../src/models/Scan';
+import { insideArea, planCells } from '../src/services/scanPlan';
+import { parseTurkishAddress } from '../src/services/mapsParser';
+import { isListingSite, splitUnpricedMenu } from '../src/services/dataQuality';
+import { repairStoredVenues } from '../src/services/repair';
 
 let server: http.Server;
 let base = '';
@@ -58,6 +65,7 @@ before(async () => {
   await ready;
   await Venue.deleteMany({});
   await getScrapeQueue().obliterate({ force: true });
+  await getDiscoverQueue().obliterate({ force: true });
   server = app.listen(0);
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
@@ -188,4 +196,64 @@ test('bulk actions', async () => {
   assert.equal((await call('POST', '/api/v1/venues/bulk', { ids: [id], action: 'refresh' })).status, 202);
   assert.equal((await call('POST', '/api/v1/venues/bulk', { ids: ['bad'], action: 'delete' })).status, 400);
   assert.equal((await call('POST', '/api/v1/venues/bulk', { ids: [id], action: 'delete' })).json.affected, 1);
+});
+
+test('area scans split the area, reject place names and can be cancelled', async () => {
+  await Scan.deleteMany({});
+  const square = [[[[32.8, 39.8], [32.9, 39.8], [32.9, 39.9], [32.8, 39.9], [32.8, 39.8]]]];
+  assert.ok(insideArea(square, { lat: 39.85, lng: 32.85 }) && !insideArea(square, { lat: 39.95, lng: 32.85 }));
+  assert.equal(planCells({ lat: 39.9, lng: 32.85 }, 1000).length, 1);
+  const cells = planCells({ lat: 39.85, lng: 32.85 }, 10000, square);
+  assert.ok(cells.length > 4 && cells.every((cell) => insideArea(square, cell)));
+  assert.ok(planCells({ lat: 39.9, lng: 32.85 }, 50000).length <= 60);
+
+  const start = (body: unknown) => call('POST', '/api/v1/venues/scans', body);
+  assert.equal((await start({ keywords: [], lat: 39.9, lng: 32.8 })).status, 400);
+  assert.equal((await start({ keywords: ['çankaya'], place: 'Çankaya, Ankara' })).status, 400);
+  assert.equal((await start({ keywords: ['kafe'], lat: 39.9, lng: 32.8, provider: 'outscraper' })).status, 400);
+  const scan = await start({ keywords: ['kafe', 'pide'], lat: 39.9, lng: 32.8, radius: 5000, coverage: 'full' });
+  assert.equal(scan.status, 202, scan.text);
+  assert.equal(scan.json.data.total, 2 * scan.json.data.cell_count);
+  assert.equal((await start({ keywords: ['kafe'], lat: 39.9, lng: 32.8 })).status, 409);
+  assert.equal((await call('POST', `/api/v1/venues/scans/${scan.json.data._id}/cancel`)).json.data.status, 'cancelled');
+  assert.equal(await getDiscoverQueue().getWaitingCount(), 0);
+  assert.equal((await call('GET', '/api/v1/venues/scans')).json.data[0].area, undefined);
+});
+
+test('a discovered venue is visible at once and still gets its audit', async () => {
+  const place = { ...PLACE, place_id: 'stub' };
+  await EnrichmentService.storeDiscovered(place, 'maps_scraper', 'maps_scraper');
+  const stub = (await Venue.findOne({ google_place_id: 'stub' }).lean())!;
+  assert.equal(stub.enrichment.status, 'queued');
+  assert.equal(stub.address.district, 'Kadıköy');
+  assert.equal((await EnrichmentService.enrichPlace(place, 'maps_scraper')).skipped, false);
+  assert.equal((await EnrichmentService.enrichPlace(place, 'maps_scraper')).skipped, true);
+});
+
+test('captions, marketplaces and odd addresses are not mistaken for venue data', async () => {
+  const item = (name: string, price: number): any => ({ item_id: name, name, price, webp_image_url: `/${name}.webp` });
+  const captions: any = [{ category_id: 'c', name: 'x', items: [item('Güzel bir gün', 0)] }];
+  assert.deepEqual(splitUnpricedMenu(captions).categories, []);
+  assert.equal(splitUnpricedMenu(captions).photos.length, 1);
+  assert.equal(splitUnpricedMenu([{ ...captions[0], items: [item('Çay', 20), item('Kek', 90), item('Tost', 80), item('Su', 0)] }]).categories[0].items.length, 4);
+  assert.deepEqual(splitUnpricedMenu([{ ...captions[0], items: [item('Reklam', 385)] }]).categories, []);
+  const prices = ['1.395', '1.400 ₺', '12.500,50 TL', '1,250.50', '110,00', '17.5', '₺85', '1.250.000'].map((raw) => ScraperService.parsePrice(raw));
+  assert.deepEqual(prices, [1395, 1400, 12500.5, 1250.5, 110, 17.5, 85, 1250000]);
+  assert.ok(isListingSite('https://www.yemeksepeti.com/restaurant/x') && isListingSite('https://www.google.com/search?q=a'));
+  assert.ok(!isListingSite('https://www.barispide.com.tr/'));
+
+  assert.equal(parseTurkishAddress('Kızılay, No:4 cafe06490 Çankaya/Ankara').district, 'Çankaya');
+  assert.equal(parseTurkishAddress('90. Sokak 8, Hatay, X, TR').city, 'Hatay');
+  const both = parseTurkishAddress('Gayret, İvedik Cd. No:11, 06170 Yenimahalle/Ankara, Ankara, X, TR');
+  assert.deepEqual([both.city, both.district], ['Ankara', 'Yenimahalle']);
+
+  await Venue.create({
+    google_place_id: 'old', name: 'Eski', data_source: 'web_menu', address: { formatted: '90. Sokak 8, Hatay, X, TR', city: 'X' },
+    contacts: { phone_numbers: ['+903252400445'], emails: ['help@sgroup.com', 'a@hs01.kep.tr'], website_url: 'https://www.yemeksepeti.com/restaurant/x' },
+    digital_presence: { has_website: true },
+  });
+  assert.ok((await repairStoredVenues()) >= 1);
+  const old = (await Venue.findOne({ google_place_id: 'old' }).lean())!;
+  assert.deepEqual([old.address.city, old.contacts.phone_numbers.length, old.contacts.emails], ['Hatay', 0, ['a@hs01.kep.tr']]);
+  assert.equal(await repairStoredVenues(), 0);
 });
