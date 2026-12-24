@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { sleep } from './browser';
 
 export interface IGeocodeQuery {
   address?: string;
@@ -7,70 +8,77 @@ export interface IGeocodeQuery {
   city?: string;
 }
 
-export class GeocoderService {
+export interface IGeocodeResult {
+  lat: number;
+  lng: number;
   /**
-   * Attempts to geocode an address using free OpenStreetMap Nominatim API,
-   * falling back from full address to neighborhood/district/city combinations.
+   * 'address' is the venue's street; 'area' is only the centre of its
+   * neighbourhood or district and must not be presented as its position.
    */
-  public static async geocode(query: IGeocodeQuery): Promise<{ lat: number; lng: number } | undefined> {
-    const candidates: string[] = [];
+  precision: 'address' | 'area';
+}
 
-    if (query.address) {
+export class GeocoderService {
+  private static cache = new Map<string, { lat: number; lng: number } | null>();
+  private static queue: Promise<unknown> = Promise.resolve();
+
+  /**
+   * Geocodes an address with OpenStreetMap Nominatim, falling back to its
+   * neighbourhood, then its district. It stops there: a city centroid would
+   * stack every unlocated venue on one point and corrupt radius queries.
+   */
+  public static async geocode(query: IGeocodeQuery): Promise<IGeocodeResult | undefined> {
+    const { address, neighborhood, district, city } = query;
+    const candidates: Array<{ q: string; precision: IGeocodeResult['precision'] }> = [];
+
+    if (address) {
       // Remove door numbers, slashes, and noise for better geocoding match
-      const cleaned = query.address
+      const cleaned = address
         .replace(/no:\s*\d+[a-z]?/i, '')
         .replace(/[\/\\()]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
-      if (cleaned) candidates.push(cleaned);
+      // Without a street, the "address" is itself just an area name.
+      const hasStreet = /\b(cd|cad|caddesi|sk|sok|sokak|sokağı|blv|bulvar[ıi]?|street|st|avenue|ave|road|rd)\b/i.test(cleaned);
+      if (cleaned) candidates.push({ q: cleaned, precision: hasStreet ? 'address' : 'area' });
     }
-
-    if (query.neighborhood && query.district && query.city) {
-      candidates.push(`${query.neighborhood}, ${query.district}, ${query.city}`);
+    if (neighborhood && district && city) {
+      candidates.push({ q: `${neighborhood}, ${district}, ${city}`, precision: 'area' });
     }
+    if (district && city) candidates.push({ q: `${district}, ${city}`, precision: 'area' });
 
-    if (query.district && query.city) {
-      candidates.push(`${query.district}, ${query.city}`);
+    for (const { q, precision } of candidates) {
+      const point = await this.lookup(q);
+      if (point) return { ...point, precision };
     }
+    return undefined;
+  }
 
-    if (query.city) {
-      candidates.push(query.city);
-    }
+  private static async lookup(q: string): Promise<{ lat: number; lng: number } | null> {
+    const cached = this.cache.get(q);
+    if (cached !== undefined) return cached;
 
-    for (const candidate of candidates) {
+    // Nominatim's usage policy allows one request per second.
+    const run = this.queue.then(async () => {
       try {
         const response = await axios.get('https://nominatim.openstreetmap.org/search', {
-          params: {
-            q: candidate,
-            format: 'json',
-            limit: 1,
-          },
-          headers: {
-            'User-Agent': 'PlaceFindSaaS/1.0 (Venue Intelligence Platform)',
-          },
+          params: { q, format: 'json', limit: 1 },
+          headers: { 'User-Agent': 'PlaceFindSaaS/1.0 (Venue Intelligence Platform)' },
           timeout: 4000,
         });
+        const item = Array.isArray(response.data) ? response.data[0] : undefined;
+        const lat = parseFloat(item?.lat);
+        const lng = parseFloat(item?.lon);
+        const valid = Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
 
-        if (Array.isArray(response.data) && response.data.length > 0) {
-          const item = response.data[0];
-          const lat = parseFloat(item.lat);
-          const lng = parseFloat(item.lon);
-
-          if (
-            Number.isFinite(lat) &&
-            Number.isFinite(lng) &&
-            Math.abs(lat) <= 90 &&
-            Math.abs(lng) <= 180 &&
-            !(Math.abs(lat) < 0.01 && Math.abs(lng) < 0.01)
-          ) {
-            return { lat, lng };
-          }
-        }
+        if (this.cache.size > 5000) this.cache.clear();
+        this.cache.set(q, valid ? { lat, lng } : null);
+        return valid ? { lat, lng } : null;
       } catch {
-        // Silently continue to next fallback candidate
+        return null; // A network error is not an answer, so it is not cached.
       }
-    }
-
-    return undefined;
+    });
+    this.queue = run.then(() => sleep(1100));
+    return run;
   }
 }

@@ -6,7 +6,10 @@ import { ScannerService } from './scanner.service';
 import { ScraperService } from './scraper.service';
 import { ImageService } from './image.service';
 import { GeocoderService } from './geocoder.service';
+import { scoreLead } from './leadScore';
 import { config } from '../config';
+
+const SOCIAL_SITE = /^https?:\/\/([\w-]+\.)*(instagram|facebook|linktr|tiktok)\.(com|ee)(\/|$)/i;
 
 export interface IEnrichOptions {
   /** Provider that produced the place row, used for details/photo handling. */
@@ -77,7 +80,8 @@ export class EnrichmentService {
         : place;
 
     // 2. Website audit: contacts, socials, QR menu, ordering channels
-    const scan = await ScannerService.scanWebsite(details.website);
+    const website = details.website || existing?.contacts?.website_url;
+    const scan = await ScannerService.scanWebsite(website);
     if (scan.error) warnings.push(`scan: ${scan.error}`);
 
     // The venue's own page is a first-class source: it states the address it
@@ -88,10 +92,13 @@ export class EnrichmentService {
     // 3. Menu scrape (entry page + its section pages) + WebP conversion
     const menu = await ScraperService.scrapeAndExtractMenu(
       details.name,
-      scan.qr_menu_url || details.website,
+      scan.qr_menu_url || (scan.error && existing?.digital_presence?.qr_menu_url) || website,
       // Only mock venues may fall back to the sample menu.
       source === 'mock',
-      { maxPages: options.maxMenuPages, instagramUrl: scan.social_media.instagram }
+      {
+        maxPages: options.maxMenuPages,
+        instagramUrl: scan.social_media.instagram || existing?.contacts?.social_media?.instagram,
+      }
     );
     if (menu.warning) warnings.push(`menu: ${menu.warning}`);
 
@@ -150,12 +157,23 @@ export class EnrichmentService {
       postal_code: details.address_parts?.postal_code || stringParts.postal_code,
     };
 
+    // A re-run knows only what its caller passed in: "refresh" sends a name and
+    // a website, not the full provider row. Whatever this run could not
+    // establish keeps its stored value - a refresh must never erase data.
+    const previous = existing?.toObject();
+    const isPartialRow = !details.types?.length;
+    const keptAddress = previous?.address;
+
     // Google's phone is a reliable seed; scanned numbers augment it.
     const googlePhone =
       details.international_phone_number || details.formatted_phone_number || undefined;
     const phoneNumbers = Array.from(
       new Set(
-        [googlePhone, ...scan.phone_numbers]
+        [
+          googlePhone,
+          ...(isPartialRow ? previous?.contacts?.phone_numbers || [] : []),
+          ...scan.phone_numbers,
+        ]
           .filter((p): p is string => Boolean(p))
           .map((p) => ScannerService.normalizePhone(p) || p)
       )
@@ -169,14 +187,27 @@ export class EnrichmentService {
     // and fallback to geocoding the address if neither provided coordinates.
     let point =
       details.geometry?.location ?? place.geometry?.location ?? profile?.coordinates;
+    let precision: IVenueDocument['location_precision'] = point ? 'exact' : undefined;
+
+    const stored = previous?.location?.coordinates;
+    if (stored?.length === 2) {
+      const [lng, lat] = stored;
+      // Refresh passes the stored point straight back; it is no more exact now.
+      if (!point || (isPartialRow && point.lat === lat && point.lng === lng)) {
+        point = { lat, lng };
+        precision = previous?.location_precision;
+      }
+    }
 
     if (!point && (address.formatted || address.city || address.district)) {
-      point = await GeocoderService.geocode({
+      const geocoded = await GeocoderService.geocode({
         address: address.formatted,
         neighborhood: address.neighborhood,
         district: address.district,
         city: address.city,
       });
+      point = geocoded;
+      precision = geocoded?.precision;
     }
 
     const hasCoordinates =
@@ -187,10 +218,13 @@ export class EnrichmentService {
       Number.isFinite(point.lng) &&
       !(Math.abs(point.lat) < 0.01 && Math.abs(point.lng) < 0.01);
 
+    const keepMenu = !menu.categories.length && Boolean(previous?.menu?.categories?.length);
+    if (keepMenu) warnings.push('menu: nothing extracted this time; the previous menu was kept');
+
     const payload: any = {
       google_place_id: details.place_id,
       name,
-      primary_type: details.types?.[0] || 'restaurant',
+      primary_type: details.types?.[0] || previous?.primary_type || 'restaurant',
       rating: details.rating,
       user_ratings_total: details.user_ratings_total,
       price_level: details.price_level,
@@ -200,32 +234,37 @@ export class EnrichmentService {
               type: 'Point' as const,
               coordinates: [point!.lng, point!.lat] as [number, number],
             },
+            location_precision: precision,
           }
         : {}),
       address: {
-        formatted: address.formatted || details.vicinity || name,
-        country: address.country,
-        city: address.city,
-        district: address.district,
-        neighborhood: address.neighborhood,
-        postal_code: address.postal_code,
+        formatted: address.formatted || details.vicinity || keptAddress?.formatted || name,
+        country: address.country || keptAddress?.country,
+        city: address.city || keptAddress?.city,
+        district: address.district || keptAddress?.district,
+        neighborhood: address.neighborhood || keptAddress?.neighborhood,
+        postal_code: address.postal_code || keptAddress?.postal_code,
       },
       contacts: {
-        phone_numbers: phoneNumbers,
-        emails: scan.emails,
-        website_url: details.website,
-        social_media: scan.social_media,
+        phone_numbers: phoneNumbers.length ? phoneNumbers : previous?.contacts?.phone_numbers || [],
+        emails: scan.emails.length ? scan.emails : previous?.contacts?.emails || [],
+        website_url: website,
+        social_media: { ...previous?.contacts?.social_media, ...scan.social_media },
       },
-      digital_presence: {
-        has_website: Boolean(details.website),
+      // An unreachable site says nothing about whether the venue has a menu.
+      digital_presence: scan.error && previous?.digital_presence
+        ? previous.digital_presence
+        : {
+        // Many venues list an Instagram page as their site; that is not one.
+        has_website: Boolean(website) && !SOCIAL_SITE.test(website!),
         has_qr_menu: scan.has_qr_menu,
         qr_menu_provider: scan.qr_menu_provider,
         qr_menu_url: scan.qr_menu_url,
         supports_online_ordering: scan.supports_online_ordering,
         ordering_channels: scan.ordering_channels,
       },
-      photos,
-      menu: {
+      photos: photos.length ? photos : previous?.photos || [],
+      menu: keepMenu ? previous!.menu : {
         currency: menu.currency,
         updated_at: new Date(),
         source_url: menu.source_url,
@@ -251,9 +290,19 @@ export class EnrichmentService {
       },
     };
 
+    // Hand-corrected fields outrank every automated source.
+    for (const field of previous?.manual_fields || []) {
+      const keys = field.split('.');
+      const last = keys.pop()!;
+      const target = keys.reduce((node: any, key) => node?.[key], payload);
+      const kept = keys.reduce((node: any, key) => node?.[key], previous);
+      if (target && kept) target[last] = kept[last];
+    }
+    payload.lead = scoreLead(payload, Boolean(scan.error));
+
     const updateOps: any = { $set: payload };
     if (!hasCoordinates) {
-      updateOps.$unset = { location: 1 };
+      updateOps.$unset = { location: 1, location_precision: 1 };
     }
 
     const venue = await Venue.findOneAndUpdate(

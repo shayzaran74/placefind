@@ -5,11 +5,18 @@ services:
       context: .
       target: runner
     container_name: placefind_app
+    mem_limit: ${APP_MEM_LIMIT:-1g}
+    init: true
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-3000}:3000"
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-3000}:3000"
     environment:
       PORT: 3000
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
+      AUTH_USER: ${AUTH_USER:-placefind}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:?set AUTH_PASSWORD in .env}
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-120}
       NODE_ENV: production
       MONGO_URI: mongodb://mongo:27017/placefind_db
       REDIS_URI: redis://redis:6379
@@ -23,10 +30,19 @@ services:
       WEBP_QUALITY: ${WEBP_QUALITY:-85}
       WEBP_MAX_WIDTH: ${WEBP_MAX_WIDTH:-1200}
       UPLOADS_DIR: /app/uploads/images
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      MENU_CRAWL_ENABLED: ${MENU_CRAWL_ENABLED:-true}
+      MENU_CRAWL_MAX_PAGES: ${MENU_CRAWL_MAX_PAGES:-20}
+      MENU_CRAWL_DELAY_MS: ${MENU_CRAWL_DELAY_MS:-400}
+      MENU_CRAWL_RESPECT_ROBOTS: ${MENU_CRAWL_RESPECT_ROBOTS:-true}
+      SCRAPER_TIMEOUT_MS: ${SCRAPER_TIMEOUT_MS:-20000}
       CDN_BASE_URL: ${CDN_BASE_URL:-}
-      ALLOW_MOCK_DATA: ${ALLOW_MOCK_DATA:-true}
+      ALLOW_MOCK_DATA: ${ALLOW_MOCK_DATA:-false}
+      UNSPLASH_ACCESS_KEY: ${UNSPLASH_ACCESS_KEY:-}
+      PLAYWRIGHT_ENABLED: ${PLAYWRIGHT_ENABLED:-true}
+      PLAYWRIGHT_EXECUTABLE_PATH: /usr/bin/chromium-browser
     volumes:
-      - uploads_data:/app/uploads/images
+      - ./uploads/images:/app/uploads/images
     depends_on:
       mongo:
         condition: service_healthy
@@ -45,6 +61,8 @@ services:
       context: .
       target: worker
     container_name: placefind_worker
+    mem_limit: ${WORKER_MEM_LIMIT:-1536m}
+    init: true
     restart: unless-stopped
     command: ["node", "dist/worker.js"]
     environment:
@@ -55,8 +73,14 @@ services:
       WEBP_QUALITY: ${WEBP_QUALITY:-85}
       WEBP_MAX_WIDTH: ${WEBP_MAX_WIDTH:-1200}
       UPLOADS_DIR: /app/uploads/images
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      MENU_CRAWL_ENABLED: ${MENU_CRAWL_ENABLED:-true}
+      MENU_CRAWL_MAX_PAGES: ${MENU_CRAWL_MAX_PAGES:-20}
+      MENU_CRAWL_DELAY_MS: ${MENU_CRAWL_DELAY_MS:-400}
+      MENU_CRAWL_RESPECT_ROBOTS: ${MENU_CRAWL_RESPECT_ROBOTS:-true}
+      SCRAPER_TIMEOUT_MS: ${SCRAPER_TIMEOUT_MS:-20000}
       CDN_BASE_URL: ${CDN_BASE_URL:-}
-      ALLOW_MOCK_DATA: ${ALLOW_MOCK_DATA:-true}
+      ALLOW_MOCK_DATA: ${ALLOW_MOCK_DATA:-false}
       PLACES_PROVIDER: ${PLACES_PROVIDER:-maps_scraper}
       PLACES_FALLBACK_PROVIDERS: ${PLACES_FALLBACK_PROVIDERS:-outscraper,apify}
       MAPS_LOCALE: ${MAPS_LOCALE:-en}
@@ -75,7 +99,7 @@ services:
       # Chromium ships in the worker image; playwright-core needs its path.
       PLAYWRIGHT_EXECUTABLE_PATH: /usr/bin/chromium-browser
     volumes:
-      - uploads_data:/app/uploads/images
+      - ./uploads/images:/app/uploads/images
     depends_on:
       mongo:
         condition: service_healthy
@@ -86,9 +110,12 @@ services:
   mongo:
     image: mongo:7.0
     container_name: placefind_mongo
+    # Mongo otherwise claims half the host's memory for its cache.
+    command: ["mongod", "--wiredTigerCacheSizeGB", "${MONGO_CACHE_GB:-0.5}"]
+    mem_limit: 1g
     restart: unless-stopped
     ports:
-      - "${MONGO_PORT:-27019}:27017"
+      - "127.0.0.1:${MONGO_PORT:-27019}:27017"
     volumes:
       - mongo_data:/data/db
     healthcheck:
@@ -105,7 +132,7 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "${REDIS_PORT:-6380}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -117,4 +144,3 @@ services:
 volumes:
   mongo_data:
   redis_data:
-  uploads_data:

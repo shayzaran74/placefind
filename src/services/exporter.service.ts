@@ -2,13 +2,15 @@ import { create } from 'xmlbuilder2';
 import { IVenueDocument } from '../models/Venue';
 import { config } from '../config';
 
-export type ExportFormat = 'json' | 'xml' | 'csv';
+export type ExportFormat = 'json' | 'xml' | 'csv' | 'menu_csv';
+export const EXPORT_FORMATS: ExportFormat[] = ['json', 'xml', 'csv', 'menu_csv'];
 
 /**
  * Export engine producing the schemas defined in the specification:
  *  - JSON: the §3.1 MongoDB document shape
  *  - XML : the §3.2 `<placefind_export>` schema
  *  - CSV : flat lead-list for sales/CRM import
+ *  - menu_csv: one row per product, for price work and menu imports
  */
 export class ExporterService {
   private static money(value: number | undefined): string {
@@ -17,10 +19,9 @@ export class ExporterService {
 
   private static formatUrl(url?: string): string | undefined {
     if (!url) return undefined;
-    if (url.startsWith('/') && config.cdnBaseUrl) {
-      return `${config.cdnBaseUrl}${url}`;
-    }
-    return url;
+    // A path-only link is useless once the file leaves this server.
+    const base = config.cdnBaseUrl || config.publicBaseUrl;
+    return url.startsWith('/') && base ? `${base}${url}` : url;
   }
 
   private static normalizeCurrency(raw?: string): string {
@@ -108,6 +109,11 @@ export class ExporterService {
       // Optional enrichment beyond the specification schema.
       categories: plainVenue.categories,
       opening_hours: plainVenue.opening_hours,
+      payment_methods: plainVenue.payment_methods,
+      languages: plainVenue.languages,
+      location_precision: plainVenue.location_precision,
+      lead: plainVenue.lead,
+      crm: plainVenue.crm,
       plus_code: plainVenue.plus_code,
       source_ids: plainVenue.source_ids,
       data_source: plainVenue.data_source,
@@ -207,7 +213,9 @@ export class ExporterService {
       if (venue.plus_code) venueNode.ele('plus_code').txt(venue.plus_code).up();
       if (venue.data_source) venueNode.ele('data_source').txt(venue.data_source).up();
 
-      const menuNode = venueNode.ele('menu', { currency: venue.menu?.currency || 'TRY' });
+      const menuNode = venueNode.ele('menu', {
+        currency: this.normalizeCurrency(venue.menu?.currency),
+      });
       for (const category of venue.menu?.categories || []) {
         const categoryNode = menuNode.ele('category', { name: category.name, id: category.category_id });
         for (const item of category.items || []) {
@@ -221,7 +229,7 @@ export class ExporterService {
           for (const variant of item.variants || []) {
             itemNode.ele('variant', { name: variant.name }).txt(this.money(variant.price)).up();
           }
-          if (item.webp_image_url) itemNode.ele('image_webp').txt(item.webp_image_url).up();
+          if (item.webp_image_url) itemNode.ele('image_webp').txt(this.formatUrl(item.webp_image_url)!).up();
           itemNode.ele('is_available').txt(String(item.is_available ?? true)).up();
           itemNode.up();
         }
@@ -231,7 +239,51 @@ export class ExporterService {
       venueNode.up();
     }
 
-    return root.end({ prettyPrint: true });
+    // Control characters scraped off a page are illegal in XML 1.0.
+    return root.end({ prettyPrint: true }).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+  }
+
+  private static csvCell(value: unknown): string {
+    let text = value === undefined || value === null ? '' : String(value);
+    // Neutralise formula injection, but leave plain numbers and phone numbers
+    // alone: "+90216..." and "-33.4" are data, not formulas.
+    if (/^[=+\-@\t\r]/.test(text) && !/^[+-]?\d[\d.]*( \| \+?\d+)*$/.test(text)) {
+      text = `'${text}`;
+    }
+    return /[",\r\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }
+
+  /** One row per product across every venue. */
+  public static manyToMenuCSV(venues: IVenueDocument[]): string {
+    const headers = [
+      'venue_id', 'venue', 'city', 'district', 'category', 'item', 'description',
+      'price', 'currency', 'variants', 'allergens', 'is_available', 'image',
+    ];
+    const rows = venues.flatMap((venue) =>
+      (venue.menu?.categories || []).flatMap((category) =>
+        (category.items || []).map((item) =>
+          [
+            String(venue._id),
+            venue.name,
+            venue.address?.city,
+            venue.address?.district,
+            category.name,
+            item.name,
+            item.description,
+            // 0 means the source printed no price, not that the item is free.
+            item.price || '',
+            this.normalizeCurrency(item.currency || venue.menu?.currency),
+            (item.variants || []).map((v) => `${v.name}: ${v.price}`).join(' | '),
+            (item.allergens || []).join(' | '),
+            item.is_available ?? true,
+            this.formatUrl(item.webp_image_url || item.original_image_url),
+          ]
+            .map(this.csvCell)
+            .join(',')
+        )
+      )
+    );
+    return `\ufeff${headers.join(',')}\n${rows.join('\n')}`;
   }
 
   /** Flat CSV lead list - one row per venue. */
@@ -265,16 +317,11 @@ export class ExporterService {
       'plus_code',
       'postal_code',
       'opening_hours',
+      'lead_score',
+      'crm_status',
+      'crm_tags',
+      'crm_notes',
     ];
-
-    const escape = (value: unknown): string => {
-      let text = value === undefined || value === null ? '' : String(value);
-      // Neutralize CSV / formula injection (=, +, -, @, \t, \r)
-      if (/^[=+\-@\t\r]/.test(text)) {
-        text = `'${text}`;
-      }
-      return /[",\n;]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-    };
 
     const rows = venues.map((venue) => {
       const categories = venue.menu?.categories || [];
@@ -309,8 +356,12 @@ export class ExporterService {
         venue.plus_code,
         venue.address?.postal_code,
         (venue.opening_hours?.weekday_text || []).join(' | '),
+        venue.lead?.score,
+        venue.crm?.status,
+        (venue.crm?.tags || []).join(' | '),
+        venue.crm?.notes,
       ]
-        .map(escape)
+        .map(this.csvCell)
         .join(',');
     });
 

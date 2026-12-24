@@ -21,22 +21,32 @@ export const config = {
   redisUri: process.env.REDIS_URI || 'redis://localhost:6379',
 
   googlePlacesApiKey: process.env.GOOGLE_PLACES_API_KEY || '',
+  unsplashAccessKey: process.env.UNSPLASH_ACCESS_KEY || '',
 
   /** WebP image pipeline (spec §2.2) */
-  webpQuality: int(process.env.WEBP_QUALITY, 85),
+  webpQuality: Math.min(100, Math.max(1, int(process.env.WEBP_QUALITY, 85))),
   webpMaxWidth: int(process.env.WEBP_MAX_WIDTH, 1200),
   uploadsDir: path.resolve(process.env.UPLOADS_DIR || './uploads/images'),
   /** Public CDN/S3 origin prefixed to stored .webp paths. Empty => relative paths. */
   cdnBaseUrl: (process.env.CDN_BASE_URL || '').replace(/\/$/, ''),
-  corsOrigin: process.env.CORS_ORIGIN || '*',
+  /**
+   * Comma-separated origins allowed to call the API from a browser. Empty means
+   * same-origin only; '*' is honoured but never together with credentials.
+   */
+  corsOrigin: process.env.CORS_ORIGIN || '',
+  /** Public origin of this deployment, used to make exported image links absolute. */
+  publicBaseUrl: (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, ''),
+  /** Lets fetches reach private addresses. For local development only. */
+  allowPrivateHosts: bool(process.env.ALLOW_PRIVATE_HOSTS, false),
 
   /**
    * HTTP Basic Auth gate in front of the dashboard and the API (/health is
    * exempt so container probes keep working). Disable with AUTH_ENABLED=false.
    */
   authEnabled: bool(process.env.AUTH_ENABLED, true),
+  /** No default: the server refuses to start with auth on and no password. */
   authUser: process.env.AUTH_USER || 'placefind',
-  authPassword: process.env.AUTH_PASSWORD || 'shayzaran74',
+  authPassword: process.env.AUTH_PASSWORD || '',
   authRealm: process.env.AUTH_REALM || 'PlaceFind SaaS',
 
   /**
@@ -72,7 +82,10 @@ export const config = {
   /** Same-origin pacing; the multi-second Maps delay is not needed here. */
   menuCrawlDelayMs: int(process.env.MENU_CRAWL_DELAY_MS, 400),
   menuCrawlRespectRobots: bool(process.env.MENU_CRAWL_RESPECT_ROBOTS, true),
-  menuCrawlBypassRobotsDomains: (process.env.MENU_CRAWL_BYPASS_ROBOTS_DOMAINS || 'akinsoft.com.tr,qrmenuapp.akinsoft.com.tr')
+  menuCrawlBypassRobotsDomains: (
+    process.env.MENU_CRAWL_BYPASS_ROBOTS_DOMAINS ||
+    'akinsoft.com.tr,qrmenuapp.akinsoft.com.tr,instagram.com,www.instagram.com,yemeksepeti.com,www.yemeksepeti.com'
+  )
     .split(',')
     .map((d) => d.trim().toLowerCase())
     .filter(Boolean),
@@ -93,7 +106,7 @@ export const config = {
    * unavailable. Responses are always tagged with `data_source` so mock rows
    * are never mistaken for live intelligence.
    */
-  allowMockData: bool(process.env.ALLOW_MOCK_DATA, true),
+  allowMockData: bool(process.env.ALLOW_MOCK_DATA, process.env.NODE_ENV !== 'production'),
 
   rateLimitWindowMs: int(process.env.RATE_LIMIT_WINDOW_MS, 60_000),
   rateLimitMax: int(process.env.RATE_LIMIT_MAX, 120),

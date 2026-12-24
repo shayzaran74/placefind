@@ -26,6 +26,8 @@ export interface IProviderSearchParams {
   /** Free-text query; overrides lat/lng/keyword when present. */
   query?: string;
   maxResults?: number;
+  /** The query names its own place, so lat/lng/radius must not filter results. */
+  anywhere?: boolean;
 }
 
 export interface IProviderResult {

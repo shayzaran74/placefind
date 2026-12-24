@@ -33,12 +33,14 @@ export function errorHandler(
   res: Response,
   _next: NextFunction
 ): void {
-  const statusCode = error instanceof ApiError ? error.statusCode : error.statusCode || 500;
+  const statusCode = error.statusCode || 500;
 
   if (statusCode >= 500) console.error('[Error]', error);
 
   res.status(statusCode).json({
     status: 'error',
-    message: error.message || 'Internal server error',
+    // Unexpected errors can carry hostnames and queries; keep those in the log.
+    message:
+      error instanceof ApiError || statusCode < 500 ? error.message : 'Internal server error',
   });
 }

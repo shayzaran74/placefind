@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import axios from 'axios';
 import sharp from 'sharp';
 import { config } from '../config';
+import { assertPublicUrl, guardedRequest } from './netGuard';
 
 export interface IWebPResult {
   /** Public URL of the stored .webp (CDN-prefixed when CDN_BASE_URL is set). */
@@ -23,15 +24,21 @@ export interface IWebPResult {
  * WebP image pipeline (spec §2.2): download -> resize -> WebP -> hashed storage.
  */
 export class ImageService {
+  private static statsCache: {
+    at: number;
+    value: { file_count: number; total_bytes: number; directory: string; writable: boolean };
+  } | null = null;
+
   private static ensureUploadsDirExists(): void {
     if (!fs.existsSync(config.uploadsDir)) {
       fs.mkdirSync(config.uploadsDir, { recursive: true });
     }
   }
 
-  /** Builds the public URL for a stored file, honouring CDN_BASE_URL. */
-  public static publicUrl(filename: string): string {
-    const relative = `/uploads/images/${filename}`;
+  /** Builds the public URL for a stored file, honouring CDN_BASE_URL and optional category subdirectory. */
+  public static publicUrl(filename: string, category?: string): string {
+    const sub = category ? `${category}/` : '';
+    const relative = `/uploads/images/${sub}${filename}`;
     return config.cdnBaseUrl ? `${config.cdnBaseUrl}${relative}` : relative;
   }
 
@@ -50,7 +57,8 @@ export class ImageService {
         const parsed = new URL(optimized);
         const innerUrl = parsed.searchParams.get('url');
         if (innerUrl) {
-          optimized = decodeURIComponent(innerUrl);
+          // searchParams already decoded it; same-site images are path-only.
+          optimized = new URL(innerUrl, parsed.origin).toString();
         }
       } catch {
         // Fall back to original URL
@@ -61,8 +69,8 @@ export class ImageService {
     // Upgrade query parameters: width -> 800, height -> 800, quality -> 90
     if (/deliveryhero|yemeksepeti|foodpanda|pedidosya/i.test(optimized) || optimized.includes('images.deliveryhero.io')) {
       optimized = optimized
-        .replace(/([?&])width=\d+/gi, '$1width=800')
-        .replace(/([?&])height=\d+/gi, '$1height=800')
+        .replace(/([?&])width=(?:\d+|%s)/gi, '$1width=800')
+        .replace(/([?&])height=(?:\d+|%s)/gi, '$1height=800')
         .replace(/([?&])quality=\d+/gi, '$1quality=90');
     } else {
       // General width/height/quality query param upgrades for common CDNs (Cloudinary, Imgix, etc.)
@@ -80,15 +88,25 @@ export class ImageService {
 
   /**
    * Downloads an image, converts it to WebP and stores it under a unique hash
-   * name (`img_<hash>.webp`). Returns conversion telemetry alongside the URL.
+   * name (`img_<hash>.webp`), optionally organized under a category directory.
    */
-  public static async convert(imageUrl: string, prefix = 'img'): Promise<IWebPResult> {
-    this.ensureUploadsDirExists();
+  public static async convert(
+    imageUrl: string,
+    prefix = 'img',
+    category?: string
+  ): Promise<IWebPResult> {
+    const targetDir = category
+      ? path.join(config.uploadsDir, category)
+      : config.uploadsDir;
+
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
 
     const targetUrl = this.optimizeUrl(imageUrl);
     const urlHash = crypto.createHash('md5').update(targetUrl).digest('hex');
     const filename = `${prefix}_${urlHash}.webp`;
-    const outputPath = path.join(config.uploadsDir, filename);
+    const outputPath = path.join(targetDir, filename);
 
     try {
       // Idempotent: reuse an already-converted file.
@@ -96,7 +114,7 @@ export class ImageService {
         const stat = fs.statSync(outputPath);
         const meta = await sharp(outputPath).metadata();
         return {
-          url: this.publicUrl(filename),
+          url: this.publicUrl(filename, category),
           filename,
           webp_bytes: stat.size,
           width: meta.width,
@@ -105,7 +123,9 @@ export class ImageService {
         };
       }
 
+      await assertPublicUrl(targetUrl);
       const response = await axios.get(targetUrl, {
+        ...guardedRequest,
         responseType: 'arraybuffer',
         timeout: 15000,
         maxContentLength: 25 * 1024 * 1024,
@@ -117,19 +137,32 @@ export class ImageService {
 
       const buffer = Buffer.from(response.data);
       const pipeline = sharp(buffer).rotate();
-      const metadata = await pipeline.metadata();
 
-      // Downscale oversized source images before encoding (bandwidth win).
-      if (metadata.width && metadata.width > config.webpMaxWidth) {
-        pipeline.resize({ width: config.webpMaxWidth, withoutEnlargement: true });
-      }
+      // Gea standardı: 800x600 (4:3) beyaz tuval (#FFFFFF) üzerine orantılı oturt ve EXIF izlerini sil
+      pipeline.resize({
+        width: 800,
+        height: 600,
+        fit: 'contain',
+        background: { r: 255, g: 255, b: 255, alpha: 1 },
+      });
+      pipeline.flatten({ background: '#ffffff' });
 
-      const info = await pipeline.webp({ quality: config.webpQuality, effort: 4 }).toFile(outputPath);
+      // Written aside, then renamed: an interrupted write must never be mistaken
+      // for a finished image by the reuse check above.
+      const partial = `${outputPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      const info = await pipeline
+        .webp({ quality: config.webpQuality, effort: 4 })
+        .toFile(partial)
+        .catch((error) => {
+          fs.rmSync(partial, { force: true });
+          throw error;
+        });
+      fs.renameSync(partial, outputPath);
 
       const savings = buffer.length > 0 ? ((buffer.length - info.size) / buffer.length) * 100 : 0;
 
       return {
-        url: this.publicUrl(filename),
+        url: this.publicUrl(filename, category),
         filename,
         original_bytes: buffer.length,
         webp_bytes: info.size,
@@ -177,10 +210,17 @@ export class ImageService {
     directory: string;
     writable: boolean;
   } {
+    // Walking the whole library on every dashboard poll would block the API.
+    if (this.statsCache && Date.now() - this.statsCache.at < 30_000) return this.statsCache.value;
+
     this.ensureUploadsDirExists();
-    const files = fs.readdirSync(config.uploadsDir).filter((f) => f.endsWith('.webp'));
+    // Recursive: stock photos live in per-category subdirectories.
+    const files = (fs.readdirSync(config.uploadsDir, { recursive: true }) as string[]).filter((f) =>
+      f.endsWith('.webp')
+    );
     const totalBytes = files.reduce(
-      (sum, f) => sum + fs.statSync(path.join(config.uploadsDir, f)).size,
+      (sum, f) =>
+        sum + (fs.statSync(path.join(config.uploadsDir, f), { throwIfNoEntry: false })?.size || 0),
       0
     );
 
@@ -193,6 +233,8 @@ export class ImageService {
       writable = false;
     }
 
-    return { file_count: files.length, total_bytes: totalBytes, directory: config.uploadsDir, writable };
+    const value = { file_count: files.length, total_bytes: totalBytes, directory: config.uploadsDir, writable };
+    this.statsCache = { at: Date.now(), value };
+    return value;
   }
 }

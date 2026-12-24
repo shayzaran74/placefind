@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { config } from '../config';
 
 const USER_AGENTS = [
@@ -23,6 +24,30 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Configured Chromium if it exists, else a distro one, else Playwright's own. */
+function resolveExecutablePath(): string | undefined {
+  return [
+    config.playwrightExecutablePath,
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/google-chrome',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].find((candidate) => candidate && fs.existsSync(candidate));
+}
+
+/**
+ * Keeps the browser off the internal network even across redirects, which
+ * Playwright's request interception does not see.
+ */
+const PRIVATE_HOST_RULES = [
+  'localhost', '*.localhost', '*.internal', '*.local', '0.0.0.0', '127.*', '10.*', '192.168.*', '169.254.*',
+  ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*`),
+  'mongo', 'redis', 'app',
+]
+  .map((host) => `MAP ${host} ~NOTFOUND`)
+  .join(', ');
+
 /**
  * Launches (or connects to) Chromium. Shared by RenderService and the Maps
  * scraper so browser configuration lives in exactly one place.
@@ -34,10 +59,16 @@ export async function launchBrowser(): Promise<any> {
     return chromium.connect(config.playwrightWsEndpoint, { timeout: 15000 });
   }
 
+  const executablePath = resolveExecutablePath();
   return chromium.launch({
     headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
-    ...(config.playwrightExecutablePath ? { executablePath: config.playwrightExecutablePath } : {}),
+    args: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+      ...(config.allowPrivateHosts ? [] : [`--host-resolver-rules=${PRIVATE_HOST_RULES}`]),
+    ],
+    ...(executablePath ? { executablePath } : {}),
     ...(config.scraperProxyUrl ? { proxy: { server: config.scraperProxyUrl } } : {}),
   });
 }

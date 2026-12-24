@@ -237,7 +237,8 @@ export class GooglePlacesService {
 
     // Fall back to parsing the formatted string: "..., Kadıköy/İstanbul"
     if ((!parsed.city || !parsed.district) && formatted) {
-      const tail = formatted.split(',').pop()?.trim() || '';
+      // "34710 Kadıköy/İstanbul": the postal code is not part of the district.
+      const tail = (formatted.split(',').pop() || '').replace(/\b\d{5}\b/, '').trim();
       const slash = tail.split('/');
       if (slash.length === 2) {
         parsed.district = parsed.district || slash[0].trim();

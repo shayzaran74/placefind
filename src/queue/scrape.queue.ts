@@ -35,6 +35,7 @@ export interface IDiscoverJobData {
   keyword?: string;
   query?: string;
   maxResults?: number;
+  anywhere?: boolean;
   provider?: string;
   force?: boolean;
   includePhotos?: boolean;
@@ -84,6 +85,17 @@ export async function enqueueScrape(
 
   // BullMQ forbids ':' in custom job ids, so sanitise the place id.
   const safeId = data.place.place_id.replace(/[^A-Za-z0-9_-]/g, '_');
+
+  // De-duplication should only cover work still in flight. BullMQ also ignores
+  // an id whose finished job is retained (1h completed, 24h failed), which
+  // would report "queued" for a retry that never runs.
+  if (!data.force) {
+    const previous = await getScrapeQueue().getJob(safeId);
+    if (previous && ((await previous.isCompleted()) || (await previous.isFailed()))) {
+      await previous.remove().catch(() => undefined);
+    }
+  }
+
   const job = await getScrapeQueue().add(JOB_ENRICH, data, {
     jobId: data.force ? `${safeId}-${Date.now()}` : safeId,
     ...options,

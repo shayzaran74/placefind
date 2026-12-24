@@ -105,6 +105,14 @@ export class SiteProfileService {
     const text = this.clean(title);
     if (!text) return undefined;
 
+    // Handle Instagram profile titles: "Full Name (@username) • Instagram..." or "(@username) • Instagram..."
+    const igMatch = text.match(/^(.*?)\s*\(@([A-Za-z0-9_.\-]+)\)\s*[•·|\-]?\s*Instagram/i);
+    if (igMatch) {
+      const fullName = igMatch[1]?.trim();
+      const username = igMatch[2]?.trim();
+      return fullName || username || undefined;
+    }
+
     const segments = text
       .split(/\s*[|·•]\s*|\s+[-–—]\s+/)
       .map((segment) => segment.trim())
@@ -335,7 +343,7 @@ export class SiteProfileService {
   }
 
   /** Languages the menu is published in, from hreflang and language switchers. */
-  private static extractLanguages($: cheerio.CheerioAPI): string[] | undefined {
+  private static extractLanguages($: cheerio.CheerioAPI, baseUrl = ''): string[] | undefined {
     const codes = new Set<string>();
 
     const push = (value?: string | null): void => {
@@ -344,6 +352,10 @@ export class SiteProfileService {
     };
 
     push($('html').attr('lang'));
+    if (/instagram\.com/i.test(baseUrl)) {
+      return codes.size ? Array.from(codes).sort() : ['tr'];
+    }
+
     $('link[rel="alternate"][hreflang]').each((_, el) => push($(el).attr('hreflang')));
     // Language switchers link to a locale-prefixed copy of the same page.
     $('a[href]').each((_, el) => {
@@ -391,6 +403,15 @@ export class SiteProfileService {
       if (bgMatch) add(bgMatch[2]);
     });
 
+    if (/instagram\.com/i.test(baseUrl)) {
+      $('img').each((_, el) => {
+        const src = $(el).attr('src') || $(el).attr('data-src');
+        if (src && (src.includes('cdninstagram') || src.includes('fbcdn'))) {
+          add(src.replace(/&amp;/g, '&'));
+        }
+      });
+    }
+
     return images.slice(0, 10);
   }
 
@@ -407,7 +428,7 @@ export class SiteProfileService {
       coordinates: this.extractCoordinates(html),
       opening_hours: this.extractOpeningHours($, nodes),
       payment_methods: this.extractPaymentMethods($),
-      languages: this.extractLanguages($),
+      languages: this.extractLanguages($, baseUrl),
       images: this.extractImages($, baseUrl),
     };
   }

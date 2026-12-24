@@ -1,6 +1,7 @@
 import axios from 'axios';
-import https from 'https';
 import { config } from '../config';
+import { launchBrowser } from './browser';
+import { assertPublicUrl, guardedRequest, isPublicUrlCached } from './netGuard';
 
 export interface IRenderResult {
   html: string;
@@ -24,7 +25,9 @@ const USER_AGENT =
  */
 export class RenderService {
   private static browserPromise: Promise<any> | null = null;
-  private static playwrightUnavailable = false;
+  private static retryBrowserAt = 0;
+  private static renderCache = new Map<string, { result: IRenderResult; ts: number }>();
+  private static readonly RENDER_CACHE_TTL_MS = 45_000;
 
   /**
    * Hosts whose last Playwright render threw, and when we learned it.
@@ -53,39 +56,96 @@ export class RenderService {
     return false;
   }
 
+  /**
+   * Shared browser, relaunched if it dies. A launch failure is remembered only
+   * for a while: one bad moment must not switch JS rendering off for good.
+   */
   private static async getBrowser(): Promise<any | null> {
-    if (!config.playwrightEnabled || this.playwrightUnavailable) return null;
+    if (!config.playwrightEnabled || Date.now() < this.retryBrowserAt) return null;
 
     if (!this.browserPromise) {
-      this.browserPromise = (async () => {
-        // Imported lazily: the platform must run without a Chromium download.
-        const { chromium } = await import('playwright-core');
-
-        if (config.playwrightWsEndpoint) {
-          return chromium.connect(config.playwrightWsEndpoint, { timeout: 10000 });
-        }
-
-        return chromium.launch({
-          headless: true,
-          args: ['--no-sandbox', '--disable-dev-shm-usage'],
-          ...(config.playwrightExecutablePath
-            ? { executablePath: config.playwrightExecutablePath }
-            : {}),
+      const launching: Promise<any> = launchBrowser()
+        .then((browser) => {
+          browser.on('disconnected', () => {
+            if (this.browserPromise === launching) this.browserPromise = null;
+          });
+          return browser;
+        })
+        .catch((error: any) => {
+          console.warn(
+            `[RenderService] Playwright unavailable (${error.message}). Falling back to static HTML fetch.`
+          );
+          this.retryBrowserAt = Date.now() + 5 * 60_000;
+          this.browserPromise = null;
+          return null;
         });
-      })().catch((error: any) => {
-        console.warn(
-          `[RenderService] Playwright unavailable (${error.message}). Falling back to static HTML fetch.`
-        );
-        this.playwrightUnavailable = true;
-        this.browserPromise = null;
-        return null;
-      });
+      this.browserPromise = launching;
     }
 
     return this.browserPromise;
   }
 
+  private static extractYemeksepetiVendorCode(url: string): string | null {
+    try {
+      const parsed = new URL(url);
+      if (!/yemeksepeti\.com/i.test(parsed.hostname)) return null;
+      const match = parsed.pathname.match(/\/restaurant\/([a-zA-Z0-9_-]+)/i);
+      if (match && match[1]) return match[1];
+      const vendorMatch = parsed.pathname.match(/\/vendor\/([a-zA-Z0-9_-]+)/i);
+      if (vendorMatch && vendorMatch[1]) return vendorMatch[1];
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static async fetchYemeksepetiVendor(vendorCode: string): Promise<any | null> {
+    try {
+      const response = await axios.get(`https://tr.fd-api.com/api/v5/vendors/${vendorCode}?include=menus`, {
+        headers: {
+          'User-Agent': 'Yemeksepeti/1.0',
+          'X-FP-API-KEY': 'android',
+        },
+        timeout: 10000,
+      });
+      return response.data;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Keeps a literal "</script>" inside JSON from ending the element early. */
+  private static scriptSafe(json: string): string {
+    return json.replace(/</g, '\\u003c');
+  }
+
   public static async render(url: string): Promise<IRenderResult> {
+    const cached = this.renderCache.get(url);
+    if (cached && Date.now() - cached.ts < this.RENDER_CACHE_TTL_MS) {
+      return cached.result;
+    }
+
+    // Yemeksepeti / Delivery Hero anti-bot bypass: web pages are blocked by PerimeterX & Cloudflare (403 Access Denied).
+    // Fetch directly from the mobile API and synthesize a document with the captured API JSON payload.
+    const yemeksepetiVendor = this.extractYemeksepetiVendorCode(url);
+    if (yemeksepetiVendor) {
+      const apiData = await this.fetchYemeksepetiVendor(yemeksepetiVendor);
+      if (apiData) {
+        const vendorName = apiData.data?.name || 'Yemeksepeti';
+        const html = `<!DOCTYPE html><html><head><title>${String(vendorName).replace(/[<>&]/g, ' ')}</title></head><body><script class="pf-captured-api" type="application/json">${this.scriptSafe(JSON.stringify(apiData))}</script></body></html>`;
+        const result: IRenderResult = {
+          html,
+          url,
+          method: 'static_html',
+          status: 200,
+        };
+        this.renderCache.set(url, { result, ts: Date.now() });
+        return result;
+      }
+    }
+
+    await assertPublicUrl(url);
+
     const host = this.hostOf(url);
     const browser = this.isStaticOnly(host) ? null : await this.getBrowser();
 
@@ -115,13 +175,18 @@ export class RenderService {
           } catch {}
         });
 
+        await context.route('**/*', async (route: any) => {
+          if (await isPublicUrlCached(route.request().url())) await route.continue().catch(() => undefined);
+          else await route.abort('blockedbyclient').catch(() => undefined);
+        });
+
         const page = await context.newPage();
         const capturedApiPayloads: string[] = [];
 
         page.on('response', async (res: any) => {
           try {
             const resUrl = res.url();
-            const contentType = res.headers()['content-type'] || '';
+            const contentType = (res.headers()['content-type'] || '').toLowerCase();
             if (
               (resUrl.includes('/graphql') ||
                 resUrl.includes('/api/') ||
@@ -130,10 +195,15 @@ export class RenderService {
                 resUrl.includes('/menu') ||
                 resUrl.includes('/catalog') ||
                 resUrl.includes('/products')) &&
-              contentType.includes('json')
+              (contentType.includes('json') ||
+                contentType.includes('javascript') ||
+                resUrl.includes('/graphql'))
             ) {
-              const text = await res.text().catch(() => '');
-              if (text && text.length > 50 && text.length < 5000000) {
+              let text = await res.text().catch(() => '');
+              if (text) {
+                text = text.replace(/^for\s*\(;;\);\s*/, '').trim();
+              }
+              if (text && text.length > 50 && text.length < 5000000 && (text.startsWith('{') || text.startsWith('['))) {
                 capturedApiPayloads.push(text);
               }
             }
@@ -211,15 +281,29 @@ export class RenderService {
           .catch(() => undefined);
         await page.waitForTimeout(2000).catch(() => undefined); // Resimlerin yüklenmesini bekle
 
+        // Redirects bypass interception, so vet where the page actually ended up.
+        await assertPublicUrl(page.url());
+
         let html = await page.content();
         if (capturedApiPayloads.length > 0) {
           const apiScripts = capturedApiPayloads
-            .map((payload) => `<script class="pf-captured-api" type="application/json">${payload}</script>`)
+            .map((payload) => `<script class="pf-captured-api" type="application/json">${this.scriptSafe(payload)}</script>`)
             .join('\n');
           html += `\n${apiScripts}`;
         }
 
-        return { html, url: page.url(), method: 'playwright', status: response?.status() };
+        const result: IRenderResult = {
+          html,
+          url: page.url(),
+          method: 'playwright',
+          status: response?.status(),
+        };
+        if (this.renderCache.size >= 30) {
+          const oldestKey = this.renderCache.keys().next().value;
+          if (oldestKey) this.renderCache.delete(oldestKey);
+        }
+        this.renderCache.set(url, { result, ts: Date.now() });
+        return result;
       } catch (error: any) {
         console.warn(`[RenderService] Playwright render failed for ${url}: ${error.message}`);
         // Spare the rest of this crawl the same timeout (see staticOnlyHosts).
@@ -230,16 +314,14 @@ export class RenderService {
     }
 
     const response = await axios.get(url, {
+      ...guardedRequest,
       timeout: config.scraperTimeoutMs,
-      maxRedirects: 5,
+      maxContentLength: 25 * 1024 * 1024,
       headers: {
         'User-Agent': USER_AGENT,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
       },
-      httpsAgent: new https.Agent({
-        rejectUnauthorized: process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0',
-      }),
       responseType: 'text',
       transformResponse: [(data) => data],
       validateStatus: (status) => status < 500,
@@ -247,7 +329,8 @@ export class RenderService {
 
     return {
       html: typeof response.data === 'string' ? response.data : String(response.data),
-      url,
+      // Relative links on the page resolve against the post-redirect address.
+      url: response.request?.res?.responseUrl || url,
       method: 'static_html',
       status: response.status,
     };

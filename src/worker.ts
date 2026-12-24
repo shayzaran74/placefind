@@ -24,7 +24,7 @@ import { Venue } from './models/Venue';
  */
 async function bootstrap(): Promise<void> {
   await mongoose.connect(config.mongoUri, { serverSelectionTimeoutMS: 10000 });
-  console.log(`[Worker] MongoDB connected (${config.mongoUri})`);
+  console.log(`[Worker] MongoDB connected`);
 
   /**
    * Discovery: scrape the provider chain for places, then fan out one
@@ -42,12 +42,18 @@ async function bootstrap(): Promise<void> {
       keyword: data.keyword,
       query: data.query,
       maxResults: data.maxResults,
+      anywhere: data.anywhere,
       provider: data.provider,
     });
 
     if (result.blocked) {
       // No provider could serve the scan; surface it instead of retrying blindly.
-      throw new UnrecoverableError(result.warning || 'All place providers were unavailable.');
+      const reasons = (result.attempted || [])
+        .map((entry) => `${entry.provider}: ${entry.reason.split('\n')[0]}`)
+        .join('; ');
+      throw new UnrecoverableError(
+        `${result.warning || 'All place providers were unavailable.'}${reasons ? ` (${reasons})` : ''}`
+      );
     }
 
     const jobIds: string[] = [];

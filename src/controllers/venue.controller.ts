@@ -1,10 +1,16 @@
 import crypto from 'crypto';
 import { Request, Response } from 'express';
 import mongoose, { FilterQuery } from 'mongoose';
-import { Venue, IVenueDocument } from '../models/Venue';
+import { Job } from 'bullmq';
+import { Venue, IVenueDocument, CRM_STATUSES } from '../models/Venue';
 import { searchPlaces, providerStatus } from '../providers';
 import { EnrichmentService } from '../services/enrichment.service';
-import { ExporterService, ExportFormat } from '../services/exporter.service';
+import { ExporterService, ExportFormat, EXPORT_FORMATS } from '../services/exporter.service';
+import { ScraperService } from '../services/scraper.service';
+import { scoreLead } from '../services/leadScore';
+import { turkishPattern } from '../services/textMatch';
+import { isForbiddenHostname } from '../services/netGuard';
+import { GeocoderService } from '../services/geocoder.service';
 import { ImageService } from '../services/image.service';
 import {
   enqueueScrape,
@@ -39,25 +45,6 @@ function hostLabel(url: URL): string {
   return url.hostname.replace(/^www\./i, '');
 }
 
-function escapeRegex(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-const FORBIDDEN_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '169.254.169.254']);
-
-function isPrivateOrLocalHost(hostname: string): boolean {
-  if (FORBIDDEN_HOSTNAMES.has(hostname.toLowerCase())) return true;
-  // Match private IPv4 ranges: 10.x.x.x, 172.16-31.x.x, 192.168.x.x, 127.x.x.x
-  if (
-    /^(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})$/.test(
-      hostname
-    )
-  ) {
-    return true;
-  }
-  return false;
-}
-
 /** Accepts "example.com/menu" as readily as a full URL. */
 export function parseIngestUrl(raw: unknown): URL {
   const text = String(raw ?? '').trim();
@@ -73,8 +60,8 @@ export function parseIngestUrl(raw: unknown): URL {
   if (candidate.protocol !== 'http:' && candidate.protocol !== 'https:') {
     throw new ApiError(400, `Only http(s) URLs can be ingested, got "${candidate.protocol}"`);
   }
-  if (!candidate.hostname.includes('.') || isPrivateOrLocalHost(candidate.hostname)) {
-    throw new ApiError(400, `"${text}" is not a permissible external host`);
+  if (isForbiddenHostname(candidate.hostname)) {
+    throw new ApiError(400, `"${text}" is not a public web address`);
   }
 
   return candidate;
@@ -94,8 +81,8 @@ function bool(value: unknown): boolean | undefined {
 function buildFilter(query: Record<string, any>): FilterQuery<IVenueDocument> {
   const filter: FilterQuery<IVenueDocument> = {};
 
-  if (query.city) filter['address.city'] = new RegExp(`^${escapeRegex(String(query.city).trim())}`, 'i');
-  if (query.district) filter['address.district'] = new RegExp(`^${escapeRegex(String(query.district).trim())}`, 'i');
+  if (query.city) filter['address.city'] = new RegExp(`^${turkishPattern(String(query.city))}`, 'i');
+  if (query.district) filter['address.district'] = new RegExp(`^${turkishPattern(String(query.district))}`, 'i');
   if (query.type) filter.primary_type = String(query.type);
   if (query.provider) filter['digital_presence.qr_menu_provider'] = String(query.provider);
   if (query.source) filter.data_source = String(query.source);
@@ -115,29 +102,140 @@ function buildFilter(query: Record<string, any>): FilterQuery<IVenueDocument> {
   if (hasEmail === true) filter['contacts.emails.0'] = { $exists: true };
   if (hasEmail === false) filter['contacts.emails.0'] = { $exists: false };
 
+  const hasPhone = bool(query.has_phone);
+  if (hasPhone !== undefined) filter['contacts.phone_numbers.0'] = { $exists: hasPhone };
+
+  const hasMenu = bool(query.has_menu);
+  if (hasMenu !== undefined) filter['menu.categories.0'] = { $exists: hasMenu };
+
+  if (query.ids) filter._id = { $in: objectIds(query.ids) };
+  if (query.tag) filter['crm.tags'] = String(query.tag);
+  if (query.min_lead_score) filter['lead.score'] = { $gte: num(query.min_lead_score, 0) };
+  // Venues stored before the pipeline existed carry no status: they are new.
+  if (query.crm_status) {
+    filter['crm.status'] = query.crm_status === 'new' ? { $in: ['new', null] } : String(query.crm_status);
+  }
+
   if (query.min_rating) filter.rating = { $gte: num(query.min_rating, 0) };
-  if (query.q) filter.name = new RegExp(escapeRegex(String(query.q).trim()), 'i');
+  if (query.q) filter.name = new RegExp(turkishPattern(String(query.q)), 'i');
 
   return filter;
 }
 
+const CONTENT_TYPES: Record<ExportFormat, string> = {
+  json: 'application/json',
+  xml: 'application/xml',
+  csv: 'text/csv',
+  menu_csv: 'text/csv',
+};
+
+function parseFormat(raw: unknown): ExportFormat {
+  const format = String(raw || 'json').toLowerCase() as ExportFormat;
+  if (!EXPORT_FORMATS.includes(format)) {
+    throw new ApiError(400, `Unsupported format "${format}". Use ${EXPORT_FORMATS.join(', ')}.`);
+  }
+  return format;
+}
+
 function sendExport(res: Response, venues: IVenueDocument[], format: ExportFormat, filename: string): void {
-  if (format === 'xml') {
-    res.header('Content-Type', 'application/xml; charset=utf-8');
-    res.header('Content-Disposition', `attachment; filename="${filename}.xml"`);
-    res.send(ExporterService.manyToXML(venues));
-    return;
-  }
+  const body = {
+    json: () => ExporterService.manyToJSON(venues),
+    xml: () => ExporterService.manyToXML(venues),
+    csv: () => ExporterService.manyToCSV(venues),
+    menu_csv: () => ExporterService.manyToMenuCSV(venues),
+  }[format]();
+  const name = format === 'menu_csv' ? `${filename}_menu.csv` : `${filename}.${format}`;
 
-  if (format === 'csv') {
-    res.header('Content-Type', 'text/csv; charset=utf-8');
-    res.header('Content-Disposition', `attachment; filename="${filename}.csv"`);
-    res.send(ExporterService.manyToCSV(venues));
-    return;
-  }
+  res.header('Content-Type', `${CONTENT_TYPES[format]}; charset=utf-8`);
+  res.header('Content-Disposition', `attachment; filename="${name}"`);
+  res.send(body);
+}
 
-  res.header('Content-Type', 'application/json; charset=utf-8');
-  res.send(ExporterService.manyToJSON(venues));
+/** Replaces the full menu with counts and a cover image, for list screens. */
+function toSummary(venue: any): any {
+  const categories: any[] = venue.menu?.categories || [];
+  const items = categories.flatMap((category) => category.items || []);
+  const withImage = items.find((item) => item.webp_image_url || item.original_image_url);
+  const { categories: _omitted, ...menu } = venue.menu || {};
+  return {
+    ...venue,
+    menu: { ...menu, category_count: categories.length, item_count: items.length },
+    cover_image:
+      venue.photos?.[0]?.webp_image_url || withImage?.webp_image_url || withImage?.original_image_url,
+  };
+}
+
+async function describeJob(job: Job): Promise<Record<string, any>> {
+  const discovery = isDiscoverJob(job.data);
+  return {
+    id: job.id,
+    kind: discovery ? 'discovery' : 'enrichment',
+    label: discovery
+      ? job.data.query || job.data.keyword || 'restaurant cafe'
+      : job.data.place?.name,
+    state: await job.getState(),
+    result: job.returnvalue ?? undefined,
+    failed_reason: job.failedReason,
+    created_on: job.timestamp,
+    processed_on: job.processedOn,
+    finished_on: job.finishedOn,
+  };
+}
+
+function objectIds(raw: unknown): mongoose.Types.ObjectId[] {
+  const ids = (Array.isArray(raw) ? raw : String(raw).split(',')).map(String).filter(Boolean);
+  if (ids.length > 500) throw new ApiError(400, 'At most 500 ids per request');
+  if (ids.some((id) => !mongoose.isValidObjectId(id))) throw new ApiError(400, 'Invalid venue id');
+  return ids.map((id) => new mongoose.Types.ObjectId(id));
+}
+
+function textList(raw: unknown, field: string): string[] {
+  if (!Array.isArray(raw)) throw new ApiError(400, `${field} must be an array`);
+  return Array.from(new Set(raw.map((v) => String(v).trim().slice(0, 200)).filter(Boolean))).slice(0, 20);
+}
+
+/** Queues a re-run for a stored venue; null when Redis is unavailable. */
+async function queueRefresh(venue: IVenueDocument, includePhotos: boolean): Promise<string | null> {
+  const jobId = await enqueueScrape({
+    ...refreshInput(venue),
+    source: venue.data_source,
+    provider: venue.provider,
+    force: true,
+    includePhotos,
+  });
+  if (jobId) {
+    await Venue.updateOne(
+      { _id: venue._id },
+      { $set: { 'enrichment.status': 'queued', 'enrichment.last_job_id': jobId } }
+    );
+  }
+  return jobId;
+}
+
+function refreshInput(venue: IVenueDocument): { place: IGooglePlaceRaw; preferScannedName: boolean } {
+  const coordinates = venue.location?.coordinates;
+  const website = venue.contacts?.website_url;
+  let host = '';
+  try {
+    host = website ? hostLabel(new URL(website)) : '';
+  } catch {
+    // Providers occasionally store malformed websites.
+  }
+  return {
+    place: {
+      place_id: venue.google_place_id,
+      name: venue.name,
+      // A URL-ingested venue may have no coordinates yet; the re-run reads them
+      // off the page again rather than seeding the pipeline with a fake point.
+      geometry:
+        coordinates?.length === 2
+          ? { location: { lat: coordinates[1], lng: coordinates[0] } }
+          : undefined,
+      website,
+    },
+    // Still named after its hostname: the first scan never found a real name.
+    preferScannedName: venue.name === host,
+  };
 }
 
 export class VenueController {
@@ -161,15 +259,23 @@ export class VenueController {
       include_photos,
     } = req.body || {};
 
-    const latitude = num(lat, 40.9876);
-    const longitude = num(lng, 29.0234);
+    const hasPoint = lat !== undefined && lng !== undefined;
+    // A place name needs its own centre: scrapers drop results outside the
+    // radius, so a default point would discard every hit in another city.
+    const centre =
+      !hasPoint && city ? await GeocoderService.geocode({ address: String(city) }) : undefined;
+    if (!hasPoint && city && !centre) throw new ApiError(400, `"${city}" haritada bulunamadı.`);
+
+    const latitude = centre?.lat ?? num(lat, 40.9876);
+    const longitude = centre?.lng ?? num(lng, 29.0234);
+    const anywhere = !hasPoint && !centre && Boolean(query);
     const rad = Math.min(Math.max(num(radius, 2000), 1), 50000);
 
     if (latitude < -90 || latitude > 90) throw new ApiError(400, 'lat must be between -90 and 90');
     if (longitude < -180 || longitude > 180) throw new ApiError(400, 'lng must be between -180 and 180');
 
     // A free-text query (or a city without coordinates) drives a text search.
-    const textQuery = query || (city && lat === undefined ? `${keyword || 'restaurant cafe'} ${city}` : undefined);
+    const textQuery = query || (city && !hasPoint ? `${keyword || 'restaurant cafe'} ${city}` : undefined);
     const maxResults = Math.min(120, Math.max(1, Math.trunc(num(max_results, 20))));
     const useQueue = asyncMode !== false;
 
@@ -183,6 +289,7 @@ export class VenueController {
         keyword,
         query: textQuery ? String(textQuery) : undefined,
         maxResults,
+        anywhere,
         provider: provider ? String(provider) : undefined,
         force: Boolean(force),
         includePhotos: Boolean(include_photos),
@@ -210,6 +317,7 @@ export class VenueController {
       keyword,
       query: textQuery ? String(textQuery) : undefined,
       maxResults,
+      anywhere,
       provider: provider ? String(provider) : undefined,
     });
 
@@ -377,15 +485,21 @@ export class VenueController {
     const limit = Math.min(200, Math.max(1, Math.trunc(num(req.query.limit, 20))));
     const filter = buildFilter(req.query as Record<string, any>);
 
-    const sortField = String(req.query.sort || 'updated_at');
-    const allowedSort = ['updated_at', 'created_at', 'rating', 'name', 'user_ratings_total'];
-    const sort: Record<string, 1 | -1> = {
-      [allowedSort.includes(sortField) ? sortField : 'updated_at']:
-        String(req.query.order) === 'asc' ? 1 : -1,
-    };
+    const requestedSort = String(req.query.sort || 'updated_at');
+    const allowedSort = ['updated_at', 'created_at', 'rating', 'name', 'user_ratings_total', 'lead.score'];
+    const sortField = allowedSort.includes(requestedSort) ? requestedSort : 'updated_at';
+    // Names read A-Z unless asked otherwise; everything else is largest first.
+    const ascending = req.query.order ? req.query.order === 'asc' : sortField === 'name';
+    // _id breaks ties, otherwise equal rows can repeat or vanish between pages.
+    const sort: Record<string, 1 | -1> = { [sortField]: ascending ? 1 : -1, _id: -1 };
 
     const [venues, total] = await Promise.all([
-      Venue.find(filter).sort(sort).skip((page - 1) * limit).limit(limit).lean(),
+      Venue.find(filter)
+        .sort(sort)
+        .collation({ locale: 'tr' })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
       Venue.countDocuments(filter),
     ]);
 
@@ -393,7 +507,7 @@ export class VenueController {
       status: 'success',
       count: venues.length,
       pagination: { page, limit, total, pages: Math.ceil(total / limit) || 0 },
-      data: venues,
+      data: req.query.view === 'summary' ? venues.map(toSummary) : venues,
     });
   });
 
@@ -439,7 +553,7 @@ export class VenueController {
       status: 'success',
       query: { lat, lng, radius_meters: radius },
       count: withDistance.length,
-      data: withDistance,
+      data: req.query.view === 'summary' ? withDistance.map(toSummary) : withDistance,
     });
   });
 
@@ -491,6 +605,7 @@ export class VenueController {
           with_online_ordering: { $sum: { $cond: ['$digital_presence.supports_online_ordering', 1, 0] } },
           with_email: { $sum: { $cond: [{ $gt: [{ $size: { $ifNull: ['$contacts.emails', []] } }, 0] }, 1, 0] } },
           avg_rating: { $avg: '$rating' },
+          hot_leads: { $sum: { $cond: [{ $gte: ['$lead.score', 70] }, 1, 0] } },
           menu_items: {
             $sum: {
               $reduce: {
@@ -504,7 +619,7 @@ export class VenueController {
       },
     ]);
 
-    const [byProvider, byCity, bySource] = await Promise.all([
+    const [byProvider, byCity, bySource, byCrm] = await Promise.all([
       Venue.aggregate([
         { $match: { 'digital_presence.qr_menu_provider': { $nin: [null, ''] } } },
         { $group: { _id: '$digital_presence.qr_menu_provider', count: { $sum: 1 } } },
@@ -518,6 +633,7 @@ export class VenueController {
         { $limit: 15 },
       ]),
       Venue.aggregate([{ $group: { _id: '$data_source', count: { $sum: 1 } } }]),
+      Venue.aggregate([{ $group: { _id: { $ifNull: ['$crm.status', 'new'] }, count: { $sum: 1 } } }]),
     ]);
 
     const summary = totals || {
@@ -527,6 +643,7 @@ export class VenueController {
       with_online_ordering: 0,
       with_email: 0,
       avg_rating: null,
+      hot_leads: 0,
       menu_items: 0,
     };
     delete (summary as any)._id;
@@ -543,6 +660,7 @@ export class VenueController {
       by_qr_provider: byProvider.map((r) => ({ provider: r._id, count: r.count })),
       by_city: byCity.map((r) => ({ city: r._id, count: r.count })),
       by_data_source: bySource.map((r) => ({ source: r._id, count: r.count })),
+      by_crm_status: byCrm.map((r) => ({ status: r._id, count: r.count })),
       image_pipeline: ImageService.storageStats(),
       queue: await getQueueStats(),
       providers: providerStatus(),
@@ -551,10 +669,7 @@ export class VenueController {
 
   /** GET /api/v1/venues/export?format=json|xml|csv - bulk export with filters. */
   public static exportAll = asyncHandler(async (req: Request, res: Response) => {
-    const format = (String(req.query.format || 'json').toLowerCase() as ExportFormat) || 'json';
-    if (!['json', 'xml', 'csv'].includes(format)) {
-      throw new ApiError(400, `Unsupported format "${format}". Use json, xml or csv.`);
-    }
+    const format = parseFormat(req.query.format);
 
     const limit = Math.min(MAX_EXPORT, Math.max(1, Math.trunc(num(req.query.limit, 1000))));
     const venues = (await Venue.find(buildFilter(req.query as Record<string, any>))
@@ -604,10 +719,7 @@ export class VenueController {
   public static exportVenue = asyncHandler(async (req: Request, res: Response) => {
     if (!mongoose.isValidObjectId(req.params.id)) throw new ApiError(400, 'Invalid venue id');
 
-    const format = (String(req.query.format || 'json').toLowerCase() as ExportFormat) || 'json';
-    if (!['json', 'xml', 'csv'].includes(format)) {
-      throw new ApiError(400, `Unsupported format "${format}". Use json, xml or csv.`);
-    }
+    const format = parseFormat(req.query.format);
 
     const venue = (await Venue.findById(req.params.id)) as IVenueDocument | null;
     if (!venue) throw new ApiError(404, 'Venue not found');
@@ -622,40 +734,199 @@ export class VenueController {
     const venue = await Venue.findById(req.params.id);
     if (!venue) throw new ApiError(404, 'Venue not found');
 
-    const coordinates = venue.location?.coordinates;
-    const place = {
-      place_id: venue.google_place_id,
-      name: venue.name,
-      // A URL-ingested venue may have no coordinates yet; the re-run reads them
-      // off the page again rather than seeding the pipeline with a fake point.
-      geometry: coordinates
-        ? { location: { lat: coordinates[1], lng: coordinates[0] } }
-        : undefined,
-      website: venue.contacts?.website_url,
-    };
-
-    const jobId = await enqueueScrape({
-      place,
-      source: venue.data_source,
-      provider: venue.provider,
-      force: true,
-      includePhotos: Boolean(req.body?.include_photos),
-    });
-
+    const includePhotos = Boolean(req.body?.include_photos);
+    const jobId = await queueRefresh(venue, includePhotos);
     if (jobId) {
-      venue.enrichment.status = 'queued';
-      venue.enrichment.last_job_id = jobId;
-      await venue.save();
       res.status(202).json({ status: 'accepted', mode: 'queued', job_id: jobId });
       return;
     }
 
+    const { place, preferScannedName } = refreshInput(venue);
     const report = await EnrichmentService.enrichPlace(place, venue.data_source, {
       provider: venue.provider,
       force: true,
-      includePhotos: Boolean(req.body?.include_photos),
+      includePhotos,
+      preferScannedName,
     });
     res.json({ status: 'success', mode: 'sync', report });
+  });
+
+  /** PATCH /api/v1/venues/:id - correct contact data and drive the sales pipeline. */
+  public static updateVenue = asyncHandler(async (req: Request, res: Response) => {
+    if (!mongoose.isValidObjectId(req.params.id)) throw new ApiError(400, 'Invalid venue id');
+    const venue = await Venue.findById(req.params.id);
+    if (!venue) throw new ApiError(404, 'Venue not found');
+
+    const body = req.body || {};
+    const manual = new Set(venue.manual_fields || []);
+    const correct = (path: string, value: unknown): void => {
+      if (JSON.stringify(venue.get(path)) === JSON.stringify(value)) return;
+      venue.set(path, value);
+      manual.add(path);
+    };
+
+    if (body.name !== undefined) {
+      const name = String(body.name).trim().slice(0, 200);
+      if (!name) throw new ApiError(400, 'name cannot be empty');
+      correct('name', name);
+    }
+    if (body.phone_numbers !== undefined) {
+      correct('contacts.phone_numbers', textList(body.phone_numbers, 'phone_numbers'));
+    }
+    if (body.emails !== undefined) {
+      const emails = textList(body.emails, 'emails');
+      const invalid = emails.find((email) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+      if (invalid) throw new ApiError(400, `"${invalid}" is not a valid email address`);
+      correct('contacts.emails', emails);
+    }
+
+    if (body.crm !== undefined) {
+      const { status, notes, tags } = body.crm || {};
+      if (status !== undefined) {
+        if (!CRM_STATUSES.includes(status)) {
+          throw new ApiError(400, `crm.status must be one of ${CRM_STATUSES.join(', ')}`);
+        }
+        venue.set('crm.status', status);
+      }
+      if (notes !== undefined) venue.set('crm.notes', String(notes).slice(0, 5000));
+      if (tags !== undefined) venue.set('crm.tags', textList(tags, 'crm.tags'));
+      venue.set('crm.updated_at', new Date());
+    }
+
+    if (manual.size) venue.set('manual_fields', Array.from(manual));
+    venue.set('lead', scoreLead(venue, Boolean(venue.lead?.reasons?.includes('website_down'))));
+    await venue.save();
+    res.json({ status: 'success', data: venue });
+  });
+
+  /** POST /api/v1/venues/bulk - { ids, action: refresh | delete | crm_status, value? } */
+  public static bulkAction = asyncHandler(async (req: Request, res: Response) => {
+    const { action, value } = req.body || {};
+    const ids = objectIds(req.body?.ids ?? []);
+    if (!ids.length) throw new ApiError(400, 'ids must not be empty');
+    const selection = { _id: { $in: ids } };
+
+    if (action === 'delete') {
+      const { deletedCount } = await Venue.deleteMany(selection);
+      res.json({ status: 'success', affected: deletedCount });
+      return;
+    }
+
+    if (action === 'crm_status') {
+      if (!CRM_STATUSES.includes(value)) {
+        throw new ApiError(400, `value must be one of ${CRM_STATUSES.join(', ')}`);
+      }
+      const { matchedCount } = await Venue.updateMany(selection, {
+        $set: { 'crm.status': value, 'crm.updated_at': new Date() },
+      });
+      res.json({ status: 'success', affected: matchedCount });
+      return;
+    }
+
+    if (action === 'refresh') {
+      const jobIds: string[] = [];
+      for (const venue of await Venue.find(selection)) {
+        const jobId = await queueRefresh(venue, false);
+        if (!jobId) throw new ApiError(503, 'Redis queue is not available for bulk refresh');
+        jobIds.push(jobId);
+      }
+      res.status(202).json({ status: 'accepted', affected: jobIds.length, job_ids: jobIds });
+      return;
+    }
+
+    throw new ApiError(400, 'action must be refresh, delete or crm_status');
+  });
+
+  /**
+   * GET /api/v1/venues/menu-items?q=latte&city=&district=
+   * What a product costs across the collected menus.
+   */
+  public static searchMenuItems = asyncHandler(async (req: Request, res: Response) => {
+    const q = String(req.query.q || '').trim();
+    if (q.length < 2) throw new ApiError(400, 'q must be at least 2 characters');
+    const name = { $regex: turkishPattern(q), $options: 'i' };
+    const { city, district } = req.query;
+
+    const rows: any[] = await Venue.aggregate([
+      {
+        $match: {
+          ...buildFilter({ city, district }),
+          // Sample menus are invented and would poison a price comparison.
+          data_source: { $ne: 'mock' },
+          'menu.categories.items.name': name,
+        },
+      },
+      { $unwind: '$menu.categories' },
+      { $unwind: '$menu.categories.items' },
+      // Price 0 means the source printed none.
+      { $match: { 'menu.categories.items.name': name, 'menu.categories.items.price': { $gt: 0 } } },
+      {
+        $project: {
+          _id: 0,
+          venue_id: '$_id',
+          venue: '$name',
+          city: '$address.city',
+          district: '$address.district',
+          category: '$menu.categories.name',
+          item: '$menu.categories.items.name',
+          price: '$menu.categories.items.price',
+          currency: { $ifNull: ['$menu.categories.items.currency', '$menu.currency'] },
+          image: '$menu.categories.items.webp_image_url',
+          menu_updated_at: '$menu.updated_at',
+        },
+      },
+      { $sort: { price: 1 } },
+      { $limit: 5000 },
+    ]);
+
+    // Averaging lira with euro is meaningless: report the most common currency
+    // and say how many rows were left out.
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      row.currency = ScraperService.normalizeCurrency(row.currency || 'TRY');
+      counts.set(row.currency, (counts.get(row.currency) || 0) + 1);
+    }
+    const currency = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] || 'TRY';
+    const matched = rows.filter((row) => row.currency === currency);
+    const prices = matched.map((row) => row.price);
+    const middle = Math.floor(prices.length / 2);
+    const round = (n: number): number => Math.round(n * 100) / 100;
+
+    res.json({
+      status: 'success',
+      query: q,
+      summary: prices.length
+        ? {
+            currency,
+            count: prices.length,
+            venue_count: new Set(matched.map((row) => String(row.venue_id))).size,
+            min: prices[0],
+            max: prices[prices.length - 1],
+            median: round(prices.length % 2 ? prices[middle] : (prices[middle - 1] + prices[middle]) / 2),
+            average: round(prices.reduce((sum, price) => sum + price, 0) / prices.length),
+            excluded_other_currency: rows.length - matched.length,
+          }
+        : null,
+      data: matched.slice(0, 300),
+    });
+  });
+
+  /**
+   * GET /api/v1/venues/jobs[?ids=a,b] - the given jobs, or the most recent ones.
+   */
+  public static listJobs = asyncHandler(async (req: Request, res: Response) => {
+    const stats = await getQueueStats();
+    if (!stats.available) throw new ApiError(503, 'Redis queue is not available');
+    const queue = getScrapeQueue();
+
+    const ids = String(req.query.ids || '').split(',').filter(Boolean).slice(0, 200);
+    const jobs = ids.length
+      ? await Promise.all(ids.map((id) => queue.getJob(id)))
+      : await queue.getJobs(['active', 'waiting', 'delayed', 'failed', 'completed'], 0, 40);
+
+    const data = await Promise.all(jobs.filter((job): job is Job => Boolean(job)).map(describeJob));
+    data.sort((a, b) => b.created_on - a.created_on);
+    res.json({ status: 'success', queue: stats, data });
   });
 
   /** DELETE /api/v1/venues/:id */

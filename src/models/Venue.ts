@@ -119,9 +119,25 @@ export interface IVenueDocument extends Document {
     last_run_at?: Date;
     error?: string;
   };
+  /** 'area' marks a neighbourhood/district centre rather than the venue's door. */
+  location_precision?: 'exact' | 'address' | 'area';
+  /** Sales pipeline state. Owned by the operator; enrichment never touches it. */
+  crm?: {
+    status: CrmStatus;
+    notes?: string;
+    tags?: string[];
+    updated_at?: Date;
+  };
+  /** Digital-menu sales potential, derived on every enrichment and edit. */
+  lead?: { score: number; reasons: string[] };
+  /** Field paths corrected by hand, which enrichment must not overwrite. */
+  manual_fields?: string[];
   created_at: Date;
   updated_at: Date;
 }
+
+export const CRM_STATUSES = ['new', 'contacted', 'interested', 'won', 'lost'] as const;
+export type CrmStatus = (typeof CRM_STATUSES)[number];
 
 const MenuItemSchema = new Schema<IMenuItem>(
   {
@@ -254,6 +270,18 @@ const VenueSchema = new Schema<IVenueDocument>(
       last_run_at: { type: Date },
       error: { type: String },
     },
+    location_precision: { type: String, enum: ['exact', 'address', 'area'] },
+    crm: {
+      status: { type: String, enum: CRM_STATUSES, default: 'new' },
+      notes: { type: String },
+      tags: { type: [String], default: undefined },
+      updated_at: { type: Date },
+    },
+    lead: {
+      score: { type: Number },
+      reasons: { type: [String], default: undefined },
+    },
+    manual_fields: { type: [String], default: undefined },
   },
   { timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' } }
 );
@@ -265,6 +293,8 @@ VenueSchema.index({ location: '2dsphere' }, { sparse: true });
 VenueSchema.index({ 'address.city': 1, 'address.district': 1 });
 VenueSchema.index({ 'digital_presence.has_qr_menu': 1 });
 VenueSchema.index({ 'digital_presence.qr_menu_provider': 1 });
+VenueSchema.index({ 'lead.score': -1 });
+VenueSchema.index({ 'crm.status': 1 });
 VenueSchema.index({ 'source_ids.cid': 1 }, { sparse: true });
 VenueSchema.index({ name: 'text', 'address.formatted': 'text' });
 

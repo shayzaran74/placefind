@@ -2,6 +2,7 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { RenderService } from './render.service';
 import { config } from '../config';
+import { guardedRequest } from './netGuard';
 
 export interface IMenuPage {
   url: string;
@@ -184,7 +185,9 @@ export class MenuCrawlerService {
   public static parseRobots(body: string): string[] {
     const rules: string[] = [];
     let inWildcardGroup = false;
-    let sawWildcard = false;
+    // Consecutive User-agent lines share one rule block; the first User-agent
+    // after a rule opens a new one.
+    let groupHasRules = false;
 
     for (const rawLine of body.split(/\r?\n/)) {
       const line = rawLine.replace(/#.*$/, '').trim();
@@ -195,15 +198,17 @@ export class MenuCrawlerService {
       const value = rest.join(':').trim();
 
       if (field === 'user-agent') {
-        // Consecutive User-agent lines share one rule block.
-        if (inWildcardGroup && sawWildcard) continue;
-        inWildcardGroup = value === '*';
-        sawWildcard = false;
+        if (groupHasRules) {
+          inWildcardGroup = false;
+          groupHasRules = false;
+        }
+        if (value === '*') inWildcardGroup = true;
         continue;
       }
 
+      if (field !== 'allow' && field !== 'disallow') continue;
+      groupHasRules = true;
       if (!inWildcardGroup) continue;
-      sawWildcard = true;
       if (field === 'disallow' && value) rules.push(`-${value}`);
       if (field === 'allow' && value) rules.push(`+${value}`);
     }
@@ -216,6 +221,7 @@ export class MenuCrawlerService {
     if (!cached) {
       cached = axios
         .get(`${origin}/robots.txt`, {
+          ...guardedRequest,
           timeout: 5000,
           responseType: 'text',
           transformResponse: [(data) => data],
@@ -225,6 +231,7 @@ export class MenuCrawlerService {
         // blocked - the same reading every crawler applies.
         .then((response) => (response.status === 200 ? this.parseRobots(String(response.data)) : []))
         .catch(() => []);
+      if (this.robotsCache.size > 500) this.robotsCache.clear();
       this.robotsCache.set(origin, cached);
     }
     return cached;
@@ -237,7 +244,12 @@ export class MenuCrawlerService {
 
     for (const rule of rules) {
       const prefix = rule.slice(1);
-      if (!pathname.startsWith(prefix)) continue;
+      // RFC 9309 wildcards: "*" matches any run, a trailing "$" anchors the end.
+      const pattern = prefix
+        .replace(/[.+?^{}()|[\]\\]/g, '\\$&')
+        .replace(/\*+/g, '.*')
+        .replace(/\$(?!$)/g, '\\$');
+      if (!new RegExp(`^${pattern}`).test(pathname)) continue;
       if (prefix.length > matched || (prefix.length === matched && rule[0] === '+')) {
         matched = prefix.length;
         verdict = rule[0] === '+';
@@ -258,7 +270,7 @@ export class MenuCrawlerService {
       if (isBypassed) return true;
 
       const rules = await this.robotRules(parsed.origin);
-      return this.isAllowed(rules, parsed.pathname);
+      return this.isAllowed(rules, parsed.pathname + parsed.search);
     } catch {
       return true;
     }
@@ -292,7 +304,9 @@ export class MenuCrawlerService {
 
     const crawlEnabled = options.crawl ?? config.menuCrawlEnabled;
     const maxPages = Math.max(1, options.maxPages ?? config.menuCrawlMaxPages);
-    if (!crawlEnabled || maxPages <= 1) return { pages, discovered: 0, warnings };
+    if (!crawlEnabled || maxPages <= 1 || /instagram\.com/i.test(entryUrl)) {
+      return { pages, discovered: 0, warnings };
+    }
 
     const $ = cheerio.load(entry.html);
     const sections = this.discoverSectionUrls($, entry.url, maxPages - 1);

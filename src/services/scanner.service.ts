@@ -347,9 +347,13 @@ export class ScannerService {
       });
     }
 
+    // An error page is not evidence about the venue; report it as a failed scan.
+    const failedStatus = rendered.status && rendered.status >= 400 ? rendered.status : undefined;
+
     return {
       has_website: true,
-      website_reachable: true,
+      website_reachable: !failedStatus,
+      error: failedStatus ? `HTTP ${failedStatus}` : undefined,
       profile: SiteProfileService.extract($, html, baseUrl),
       has_qr_menu: hasQrMenu,
       qr_menu_provider: qrProvider,

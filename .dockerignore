@@ -1,0 +1,9 @@
+# Allow-list: the working tree holds customer files and private keys (gea/),
+# which must never enter a build context.
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!src
+!public
+**/.DS_Store

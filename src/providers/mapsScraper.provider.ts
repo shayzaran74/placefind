@@ -130,7 +130,7 @@ export class MapsScraperProvider implements IPlaceProvider {
       // Google's text search ignores the viewport, so enforce the radius here.
       const withinRadius = places.filter((place) => {
         const location = place.geometry?.location;
-        if (!location) return true;
+        if (!location || params.anywhere) return true;
         return distanceMeters(params.lat, params.lng, location.lat, location.lng) <= radiusLimit;
       });
 

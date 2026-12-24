@@ -10,6 +10,9 @@ router.post('/within', VenueController.findWithin);
 router.get('/nearby', VenueController.findNearby);
 router.get('/stats', VenueController.getStats);
 router.get('/export', VenueController.exportAll);
+router.get('/menu-items', VenueController.searchMenuItems);
+router.post('/bulk', VenueController.bulkAction);
+router.get('/jobs', VenueController.listJobs);
 router.get('/jobs/:jobId', VenueController.getJobStatus);
 router.get('/', VenueController.listVenues);
 
@@ -17,6 +20,7 @@ router.get('/', VenueController.listVenues);
 router.get('/:id', VenueController.getVenueById);
 router.get('/:id/export', VenueController.exportVenue);
 router.post('/:id/refresh', VenueController.refreshVenue);
+router.patch('/:id', VenueController.updateVenue);
 router.delete('/:id', VenueController.deleteVenue);
 
 export default router;

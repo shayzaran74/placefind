@@ -8,6 +8,23 @@ JSON/XML/CSV dışa aktarım.
 (`POST /api/v1/venues/ingest`) — elinizdeki QR menü/restoran adreslerinden menüyü
 ve mekan künyesini çıkarır. Her iki yol da aynı zenginleştirme hattını kullanır.
 
+## Panel
+
+| Ekran | Ne işe yarar |
+| :-- | :-- |
+| Mekanlar | Satış potansiyeline göre sıralı liste, hazır segmentler, satış durumu/not/etiket, toplu işlem, dışa aktarma |
+| Veri topla | Bölge taraması veya adresten menü alma |
+| Fiyat karşılaştır | Bir ürünün toplanan menülerdeki ortanca/en düşük/en yüksek fiyatı |
+| Stok görsel | Unsplash'ten ücretsiz lisanslı ürün fotoğrafı (`UNSPLASH_ACCESS_KEY` gerekir) |
+| İşler | Kuyruktaki ve biten işler, hata nedenleri |
+
+**Satış potansiyeli** (0-100) `src/services/leadScore.ts` içinde hesaplanır:
+QR menüsü/sitesi/online siparişi olmaması, ulaşılabilirlik ve yorum sayısı.
+Gerekçeler `lead.reasons` alanında saklanır.
+
+Yeniden tarama veri silmez: o çalışmada bulunamayan alanlar eski değerini,
+elle düzeltilen alanlar (`manual_fields`) her zaman sizin değerinizi korur.
+
 Referans doküman: [`SAAS_SPECIFICATION.md`](./SAAS_SPECIFICATION.md)
 
 ## Mimari
@@ -123,10 +140,14 @@ npx ts-node tests/livemenu.ts https://menu.barispide1998.com/
 ## Çalıştırma
 
 ```bash
-cp .env.example .env          # GOOGLE_PLACES_API_KEY'i doldurun
+cp .env.example .env          # AUTH_PASSWORD zorunludur: openssl rand -base64 24
+mkdir -p uploads/images       # Linux'ta uid 1000 yazabilmeli
 docker compose up -d --build  # app + worker + mongo + redis
-open http://localhost:3000
+open http://localhost:3010    # APP_PORT
 ```
+
+Portlar yalnızca `127.0.0.1`'e açılır. Sunucuda önüne TLS sonlandıran bir ters
+vekil (nginx) koyun ve `PUBLIC_BASE_URL`'i sitenin adresine ayarlayın.
 
 Varsayılan kurulumda **hiçbir API anahtarı gerekmez** — `maps_scraper` devreye
 girer. `GOOGLE_PLACES_API_KEY` yalnızca `PLACES_PROVIDER=places_api` seçilirse
@@ -139,7 +160,9 @@ Yerel geliştirme:
 npm install
 npm run dev          # API (ts-node-dev)
 npm run dev:worker   # scraper worker
-npm test             # doğrulama paketi (171 kontrol, ağ gerektirmez)
+npm test             # doğrulama paketi (ağ gerektirmez)
+# Uçtan uca regresyon; atılabilir bir veritabanı ister:
+MONGO_URI=mongodb://localhost:27017/regression REDIS_URI=redis://localhost:6379 npm run test:regression
 ```
 
 Üç opt-in canlı sonda (ağ erişimi gerektirdikleri için `npm test` dışında):
@@ -160,19 +183,25 @@ npx ts-node tests/livemenu.ts https://menu.barispide1998.com/  # adresten alım
 | `GET /api/v1/venues/nearby` | `$near` yarıçap sorgusu (2dsphere) |
 | `POST /api/v1/venues/within` | `$geoWithin` bbox/polygon sorgusu |
 | `GET /api/v1/venues/stats` | Pazar ve pipeline istatistikleri |
-| `GET /api/v1/venues/export` | Toplu dışa aktarım (`json` \| `xml` \| `csv`) |
+| `GET /api/v1/venues/export` | Toplu dışa aktarım (`json` \| `xml` \| `csv` \| `menu_csv`) |
+| `GET /api/v1/venues/menu-items?q=` | Ürün fiyat karşılaştırması |
+| `POST /api/v1/venues/bulk` | `{ids, action: refresh \| delete \| crm_status, value}` |
+| `GET /api/v1/venues/jobs?ids=` | Verilen işler veya son işler |
+| `PATCH /api/v1/venues/:id` | İletişim düzeltme; `crm: {status, notes, tags}` |
 | `GET /api/v1/venues/jobs/:jobId` | Kuyruk işi durumu |
 | `GET /api/v1/venues/:id` | Tek mekan |
 | `GET /api/v1/venues/:id/export` | Tek mekan dışa aktarımı |
 | `POST /api/v1/venues/:id/refresh` | Pipeline'ı yeniden çalıştır |
 | `DELETE /api/v1/venues/:id` | Mekanı sil |
-| `GET /health` | Mongo/Redis/Places/kuyruk/pipeline durumu |
+| `GET /api/v1/status` | Mongo/Redis/sağlayıcı/kuyruk/pipeline durumu |
+| `GET /health` | Şifresiz canlılık kontrolü |
 
 Filtre parametreleri (`list` ve `export` ortak): `q`, `city`, `district`, `type`,
 `provider` (QR menü platformu), `provider_name` (veri sağlayıcı), `source`
 (`web_menu` = adresten alınan),
 `status`, `has_qr_menu`, `has_website`, `has_email`,
-`supports_online_ordering`, `min_rating`, `sort`, `order`, `page`, `limit`.
+`supports_online_ordering`, `has_phone`, `has_menu`, `crm_status`, `tag`,
+`min_lead_score`, `ids`, `view=summary` (menüsüz hafif liste), `min_rating`, `sort`, `order`, `page`, `limit`.
 
 `POST /search` gövdesi: `lat`, `lng`, `radius`, `keyword`, `query`, `city`,
 `provider`, `max_results`, `async`, `force`, `include_photos`.
@@ -215,7 +244,10 @@ Tam liste için `.env.example`. Öne çıkanlar:
 | `WEBP_QUALITY` | `85` | WebP sıkıştırma kalitesi |
 | `WEBP_MAX_WIDTH` | `1200` | Kodlamadan önce küçültme genişliği |
 | `CDN_BASE_URL` | — | `.webp` yollarına eklenen genel origin |
-| `ALLOW_MOCK_DATA` | `true` | API anahtarı yokken örnek veri döndür |
+| `AUTH_PASSWORD` | — | **Zorunlu.** Panel şifresi; yoksa sunucu açılmaz |
+| `CORS_ORIGIN` | boş | Boş = yalnızca aynı origin |
+| `PUBLIC_BASE_URL` | — | Dışa aktarılan görsel bağlantılarının kökü |
+| `ALLOW_MOCK_DATA` | üretimde `false` | API anahtarı yokken örnek veri döndür |
 | `SCRAPER_CONCURRENCY` | `2` | Worker başına eşzamanlı iş |
 | `PLAYWRIGHT_ENABLED` | `true` | JS render; kapalıysa statik fetch |
 | `PLAYWRIGHT_WS_ENDPOINT` | — | Uzak tarayıcı (ör. browserless) |

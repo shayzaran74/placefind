@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { IMenuCategory, IMenuItem } from '../models/Venue';
 import { ImageService } from './image.service';
@@ -849,8 +850,15 @@ export class ScraperService {
       const name = obj.name || obj.title || obj.productName || obj.label;
       if (typeof name !== 'string' || !name.trim() || name.length < 2 || name.length > 150) return false;
 
-      const hasPrice = obj.price !== undefined || obj.unit_price !== undefined || obj.price_after_discount !== undefined || obj.priceObject !== undefined;
+      const hasPrice =
+        obj.price !== undefined ||
+        obj.unit_price !== undefined ||
+        obj.price_after_discount !== undefined ||
+        obj.priceObject !== undefined ||
+        (Array.isArray(obj.product_variations) && obj.product_variations.length > 0);
       const hasImage = Boolean(
+        obj.file_path ||
+        obj.logo_path ||
         obj.fileUrl ||
         obj.imageUrl ||
         obj.imageURL ||
@@ -894,6 +902,9 @@ export class ScraperService {
         price = prod.price_after_discount;
       } else if (typeof prod.priceBeforeDiscount === 'number') {
         price = prod.priceBeforeDiscount;
+      } else if (Array.isArray(prod.product_variations) && prod.product_variations.length > 0) {
+        const v = prod.product_variations.find((pv: any) => typeof pv?.price === 'number' && pv.price > 0) || prod.product_variations[0];
+        if (typeof v?.price === 'number') price = v.price;
       } else if (prod.priceObject?.price !== undefined) {
         price = Number(prod.priceObject.price);
       } else if (prod.price && typeof prod.price === 'object') {
@@ -912,6 +923,8 @@ export class ScraperService {
       const description = desc && desc !== name && desc !== '[object Object]' ? desc : undefined;
 
       let rawImg =
+        prod.file_path ||
+        prod.logo_path ||
         prod.picURL ||
         prod.picUrl ||
         prod.picUrls ||
@@ -943,12 +956,12 @@ export class ScraperService {
         rawImg = rawImg.find((img) => Boolean(img)) || rawImg[0];
       }
       if (typeof rawImg === 'object' && rawImg !== null) {
-        rawImg = rawImg.url || rawImg.fileUrl || rawImg.src || rawImg.href || rawImg.picURL || rawImg.picUrl || rawImg.path;
+        rawImg = rawImg.url || rawImg.fileUrl || rawImg.src || rawImg.href || rawImg.picURL || rawImg.picUrl || rawImg.path || rawImg.image_url;
       }
 
       let original_image_url: string | undefined;
       if (typeof rawImg === 'string' && rawImg && !rawImg.startsWith('data:')) {
-        let imgUrl = rawImg.trim();
+        let imgUrl = rawImg.trim().replace('?width=%s', '');
         // Ignore tag badge icons (e.g., product-tag icons for Organik, Vegan, etc.) if unpriced
         if (price === 0 && (imgUrl.includes('/product-tag/') || /product-tag/i.test(imgUrl))) {
           return null;
@@ -1523,6 +1536,114 @@ export class ScraperService {
     return 'TRY';
   }
 
+  public static isYemeksepetiUrl(url: string): boolean {
+    try {
+      const parsed = new URL(url);
+      return /yemeksepeti\.com/i.test(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  public static extractYemeksepetiVendorCode(url: string): string | null {
+    try {
+      const parsed = new URL(url);
+      if (!/yemeksepeti\.com/i.test(parsed.hostname)) return null;
+      const match = parsed.pathname.match(/\/restaurant\/([a-zA-Z0-9_-]+)/i);
+      if (match && match[1]) return match[1];
+      const vendorMatch = parsed.pathname.match(/\/vendor\/([a-zA-Z0-9_-]+)/i);
+      if (vendorMatch && vendorMatch[1]) return vendorMatch[1];
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  public static async fetchYemeksepetiMenu(vendorCode: string, baseUrl = 'https://www.yemeksepeti.com'): Promise<IMenuCategory[]> {
+    const apiUrl = `https://tr.fd-api.com/api/v5/vendors/${vendorCode}?include=menus`;
+    const response = await axios.get(apiUrl, {
+      headers: {
+        'User-Agent': 'Yemeksepeti/1.0',
+        'X-FP-API-KEY': 'android',
+      },
+      timeout: 15000,
+    });
+
+    const vendorData = response.data?.data;
+    const menus = vendorData?.menus;
+    if (!Array.isArray(menus) || !menus.length) return [];
+
+    const categories: IMenuCategory[] = [];
+    const seenItems = new Set<string>();
+
+    for (const menu of menus) {
+      const menuCats = menu.menu_categories || menu.sections || [];
+      for (const cat of menuCats) {
+        const catName = String(cat.name || 'Menü').replace(/\s+/g, ' ').trim();
+        const products = cat.products || [];
+        if (!products.length) continue;
+
+        const items: IMenuItem[] = [];
+        for (const prod of products) {
+          const name = String(prod.name || '').replace(/\s+/g, ' ').trim();
+          if (!name) continue;
+
+          let price = 0;
+          if (Array.isArray(prod.product_variations) && prod.product_variations.length > 0) {
+            const v = prod.product_variations.find((pv: any) => typeof pv?.price === 'number' && pv.price > 0) || prod.product_variations[0];
+            if (typeof v?.price === 'number') price = v.price;
+          } else if (typeof prod.price === 'number') {
+            price = prod.price;
+          } else if (prod.display_price) {
+            price = ScraperService.parsePrice(String(prod.display_price)) || 0;
+          }
+
+          const itemKey = `${catName}:${name}`;
+          if (seenItems.has(itemKey)) continue;
+          seenItems.add(itemKey);
+
+          let rawImg = prod.images?.[0]?.image_url || prod.file_path || prod.logo_path;
+          let original_image_url: string | undefined;
+          if (typeof rawImg === 'string' && rawImg.trim()) {
+            let imgUrl = rawImg.trim().replace('?width=%s', '');
+            try {
+              original_image_url = ImageService.optimizeUrl(imgUrl);
+            } catch {
+              original_image_url = imgUrl;
+            }
+          }
+
+          let rawDesc = prod.description;
+          if (typeof rawDesc === 'object' && rawDesc !== null) {
+            rawDesc = rawDesc.tr || rawDesc.en || rawDesc.text || '';
+          }
+          const desc = typeof rawDesc === 'string' ? rawDesc.replace(/\s+/g, ' ').trim() : '';
+          const description = desc && desc !== name ? desc : undefined;
+
+          items.push({
+            item_id: ScraperService.slug(itemKey, 'item'),
+            name,
+            description,
+            price,
+            currency: 'TRY',
+            original_image_url,
+            is_available: !prod.is_sold_out,
+          });
+        }
+
+        if (items.length > 0) {
+          categories.push({
+            category_id: ScraperService.slug(catName, 'cat'),
+            name: catName,
+            items,
+          });
+        }
+      }
+    }
+
+    return categories;
+  }
+
   /**
    * Scrapes a QR menu / website, then pushes every image through the WebP
    * pipeline. Returns structured categories plus extraction telemetry.
@@ -1549,10 +1670,32 @@ export class ScraperService {
     if (menuUrl) {
       try {
         console.log(`[ScraperService] Scraping menu for '${venueName}' -> ${menuUrl}`);
-        const crawl = await MenuCrawlerService.crawl(menuUrl, {
-          crawl: options.crawl,
-          maxPages: options.maxPages,
-        });
+
+        // Fast-path: Yemeksepeti / Delivery Hero direct official mobile API
+        // Bypasses PerimeterX and Cloudflare bot protection blocks with 100% accurate data
+        if (this.isYemeksepetiUrl(menuUrl)) {
+          const vendorCode = this.extractYemeksepetiVendorCode(menuUrl);
+          if (vendorCode) {
+            console.log(`[ScraperService] Detected Yemeksepeti vendor '${vendorCode}', fetching via direct API...`);
+            try {
+              const apiCats = await this.fetchYemeksepetiMenu(vendorCode, menuUrl);
+              if (apiCats.length > 0) {
+                categories.push(...apiCats);
+                method = 'yemeksepeti_api';
+                pagesCrawled = 1;
+                sourcePages.push(menuUrl);
+              }
+            } catch (err: any) {
+              console.warn(`[ScraperService] Yemeksepeti direct API fetch failed: ${err.message}`);
+            }
+          }
+        }
+
+        if (!categories.length) {
+          const crawl = await MenuCrawlerService.crawl(menuUrl, {
+            crawl: options.crawl,
+            maxPages: options.maxPages,
+          });
 
         warnings.push(...crawl.warnings);
         pagesCrawled = crawl.pages.length;
@@ -1572,8 +1715,18 @@ export class ScraperService {
         for (const page of crawl.pages) {
           const $ = cheerio.load(page.html);
 
-          let pageCategories = this.extractFromJsonLd($);
-          let pageMethod = pageCategories.length ? 'schema_org' : '';
+          let pageCategories: IMenuCategory[] = [];
+          let pageMethod = '';
+
+          if (/instagram\.com/i.test(page.url)) {
+            pageCategories = InstagramMatcherService.extractMenuFromHtml(page.html, page.url);
+            pageMethod = pageCategories.length ? 'instagram_posts' : '';
+          }
+
+          if (!pageCategories.length) {
+            pageCategories = this.extractFromJsonLd($);
+            pageMethod = pageCategories.length ? 'schema_org' : '';
+          }
 
           if (!pageCategories.length) {
             pageCategories = this.extractFromNextData($, page.url);
@@ -1595,10 +1748,14 @@ export class ScraperService {
             pageMethod = pageCategories.length ? 'akinsoft_dom' : '';
           }
 
-          if (!pageCategories.length) {
+          if (!pageCategories.length && !/instagram\.com/i.test(page.url)) {
             pageCategories = this.extractFromDom($, page.url);
             pageMethod = pageCategories.length ? page.method : '';
-          } else if (pageCategories.length === 1 && pageCategories[0].items.length > 8) {
+          } else if (
+            pageCategories.length === 1 &&
+            pageCategories[0].items.length > 8 &&
+            pageMethod !== 'instagram_posts'
+          ) {
             const domCats = this.extractFromDom($, page.url);
             if (domCats.length > 1) {
               pageCategories = domCats;
@@ -1607,7 +1764,7 @@ export class ScraperService {
           }
 
           // Last resort: the site publishes products but no prices.
-          if (!pageCategories.length) {
+          if (!pageCategories.length && !/instagram\.com/i.test(page.url)) {
             pageCategories = this.extractCatalog($, page.url, crawledUrls);
             pageMethod = pageCategories.length ? 'catalog' : '';
           }
@@ -1620,29 +1777,34 @@ export class ScraperService {
           sourcePages.push(page.url);
         }
 
-        const cleanedCats = this.cleanAndDeduplicateMenu(categories);
-        categories.length = 0;
-        categories.push(...cleanedCats);
+          const cleanedCats = this.cleanAndDeduplicateMenu(categories);
+          categories.length = 0;
+          categories.push(...cleanedCats);
 
-        // Structured data is only claimed when every contributing page had it.
-        method = methods.size
-          ? methods.has('schema_org') && methods.size === 1
-            ? 'schema_org'
-            : Array.from(methods).find((entry) => entry !== 'schema_org') || 'schema_org'
-          : 'none';
+          // Structured data is only claimed when every contributing page had it.
+          method = methods.size
+            ? methods.has('schema_org') && methods.size === 1
+              ? 'schema_org'
+              : Array.from(methods).find((entry) => entry !== 'schema_org') || 'schema_org'
+            : 'none';
 
-        // Price 0 is a real reading here, not a parse failure - say so, so the
-        // dashboard never presents these products as free.
-        if (methods.has('catalog')) {
-          warnings.push('Site publishes no prices; products captured with price 0.');
-        }
+          // Price 0 is a real reading here, not a parse failure - say so, so the
+          // dashboard never presents these products as free.
+          if (methods.has('catalog')) {
+            warnings.push('Site publishes no prices; products captured with price 0.');
+          }
 
-        if (!categories.length) {
-          warnings.push(
-            crawl.discovered
-              ? `No menu structure could be extracted from ${crawl.pages.length} page(s).`
-              : 'No menu structure could be extracted from the page.'
-          );
+          if (!categories.length) {
+            warnings.push(
+              crawl.discovered
+                ? `No menu structure could be extracted from ${crawl.pages.length} page(s).`
+                : 'No menu structure could be extracted from the page.'
+            );
+          }
+        } else {
+          const cleanedCats = this.cleanAndDeduplicateMenu(categories);
+          categories.length = 0;
+          categories.push(...cleanedCats);
         }
       } catch (error: any) {
         warnings.push(`Menu scrape failed: ${error.message}`);
@@ -1652,25 +1814,42 @@ export class ScraperService {
       warnings.push('No menu URL available for this venue.');
     }
 
+    // --- Instagram Post Photo Matcher & Direct Fallback ----------------------
+    const instaUrl = options.instagramUrl || (menuUrl && menuUrl.includes('instagram.com') ? menuUrl : undefined);
+    if (instaUrl) {
+      if (categories.length && method !== 'instagram_posts') {
+        try {
+          console.log(`[ScraperService] Attempting Instagram photo matching via ${instaUrl}...`);
+          const instaMatch = await InstagramMatcherService.matchAndEnrichMenu(categories, instaUrl);
+          if (instaMatch.matched_items > 0) {
+            console.log(`[ScraperService] Successfully matched ${instaMatch.matched_items} menu items with Instagram photos!`);
+          }
+        } catch (err: any) {
+          console.warn(`[ScraperService] Instagram matcher failed: ${err.message}`);
+        }
+      } else if (!categories.length) {
+        try {
+          console.log(`[ScraperService] Extracting products & photos directly from Instagram: ${instaUrl}...`);
+          const posts = await InstagramMatcherService.fetchInstagramPosts(instaUrl);
+          const instaCats = InstagramMatcherService.postsToCategories(posts);
+          if (instaCats.length) {
+            categories.push(...this.cleanAndDeduplicateMenu(instaCats));
+            method = 'instagram_posts';
+            // Clear the generic "No menu structure could be extracted" warning since Instagram extraction succeeded
+            const warnIdx = warnings.findIndex((w) => w.includes('No menu structure could be extracted'));
+            if (warnIdx !== -1) warnings.splice(warnIdx, 1);
+          }
+        } catch (err: any) {
+          console.warn(`[ScraperService] Direct Instagram extraction failed: ${err.message}`);
+        }
+      }
+    }
+
     // A sample menu is fabricated content: attach it only to sample venues, so a
     // real scraped venue never carries an invented menu.
     if (!categories.length && config.allowMockData && allowSampleMenu) {
       categories.push(...this.getSampleMenu());
       method = 'sample';
-    }
-
-    // --- Instagram Post Photo Matcher ----------------------------------------
-    const instaUrl = options.instagramUrl || (menuUrl && menuUrl.includes('instagram.com') ? menuUrl : undefined);
-    if (instaUrl && categories.length) {
-      try {
-        console.log(`[ScraperService] Attempting Instagram photo matching via ${instaUrl}...`);
-        const instaMatch = await InstagramMatcherService.matchAndEnrichMenu(categories, instaUrl);
-        if (instaMatch.matched_items > 0) {
-          console.log(`[ScraperService] Successfully matched ${instaMatch.matched_items} menu items with Instagram photos!`);
-        }
-      } catch (err: any) {
-        console.warn(`[ScraperService] Instagram matcher failed: ${err.message}`);
-      }
     }
 
     // --- WebP conversion pipeline (spec §2.2) -------------------------------

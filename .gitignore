@@ -15,3 +15,5 @@ strix_runs/
 *.jpeg
 *.png
 *.gif
+__pycache__/
+*.p8

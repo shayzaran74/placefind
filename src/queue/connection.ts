@@ -27,7 +27,7 @@ export function getRedisConnection(): IORedis {
 
     connection.on('ready', () => {
       if (available !== true) {
-        console.log(`[Redis] Connected to ${config.redisUri}`);
+        console.log('[Redis] Connected.');
         available = true;
       }
     });
@@ -41,7 +41,15 @@ export async function isRedisAvailable(): Promise<boolean> {
   try {
     const redis = getRedisConnection();
     if (redis.status === 'wait' || redis.status === 'end') await redis.connect();
-    await redis.ping();
+    // While reconnecting, ioredis queues commands indefinitely, so an unbounded
+    // ping would hang every request instead of degrading to inline processing.
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      redis.ping(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Redis ping timed out')), 1500);
+      }),
+    ]).finally(() => clearTimeout(timer));
     available = true;
     return true;
   } catch {
