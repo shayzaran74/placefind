@@ -160,7 +160,8 @@ app.get('/api/v1', (_req, res) => {
       'POST /api/v1/venues/:id/refresh': 'Re-run the enrichment pipeline',
       'PATCH /api/v1/venues/:id': 'Correct contact data; set CRM status, notes, tags',
       'DELETE /api/v1/venues/:id': 'Delete a venue',
-      'POST /api/v1/photos/unsplash': 'Free stock photos, converted to WebP',
+      'POST /api/v1/photos/unsplash': 'Free stock photos, served by Unsplash',
+      'POST /api/v1/photos/unsplash/download': 'Report a chosen photo to Unsplash',
       'GET  /api/v1/status': 'Provider, queue and storage status',
     },
   });

@@ -1,7 +1,21 @@
 import axios from 'axios';
 import { config } from '../config';
 import { ApiError } from '../middleware/error';
-import { ImageService, IWebPResult } from './image.service';
+
+/** Links back to Unsplash must name the application they come from. */
+const withReferral = (url: string): string => {
+  const target = new URL(url);
+  target.searchParams.set('utm_source', 'placefind');
+  target.searchParams.set('utm_medium', 'referral');
+  return target.href;
+};
+
+/** The access key is sent along, so only Unsplash's own endpoint may be called. */
+export const isDownloadLocation = (value: unknown): value is string => {
+  if (typeof value !== 'string' || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.origin === 'https://api.unsplash.com' && !url.username && !url.password && /^\/photos\/[\w-]+\/download$/.test(url.pathname);
+};
 
 export interface IUnsplashPhotoResult {
   id: string;
@@ -15,11 +29,11 @@ export interface IUnsplashPhotoResult {
   unsplash_url: string;
   original_url: string;
   preview_url: string;
+  download_location: string | null;
   width: number;
   height: number;
   license: string;
   is_free: boolean;
-  webp?: IWebPResult;
 }
 
 export interface IUnsplashSearchResponse {
@@ -101,14 +115,13 @@ export class UnsplashService {
   }
 
   /**
-   * Searches photos on Unsplash and optionally converts/downloads them to WebP.
-   * Includes smart translation fallback (e.g. salata -> salad) and parallel processing.
+   * Searches photos on Unsplash, retrying a known Turkish food term in English
+   * (e.g. salata -> salad).
    */
   public static async searchAndProcess(options: {
     query: string;
     count?: number;
     orientation?: string;
-    convertWebp?: boolean;
   }): Promise<IUnsplashSearchResponse> {
     const accessKey = this.getAccessKey();
     const query = options.query.trim();
@@ -116,9 +129,8 @@ export class UnsplashService {
     const orientation = options.orientation && ['landscape', 'portrait', 'squarish'].includes(options.orientation)
       ? options.orientation
       : undefined;
-    const convertWebp = options.convertWebp !== false;
 
-    // Normalize for directory name and translation check
+    // Normalize for the translation check
     const normalizedLower = query.toLocaleLowerCase('tr').trim();
     const translated = TR_TO_EN_DICTIONARY[normalizedLower];
 
@@ -187,22 +199,6 @@ export class UnsplashService {
       ? parseInt(response.headers['x-ratelimit-limit'], 10)
       : null;
 
-    // Kategori klasör adını normalize et
-    const category = query
-      .toLocaleLowerCase('tr')
-      .replace(/ğ/g, 'g')
-      .replace(/ü/g, 'u')
-      .replace(/ş/g, 's')
-      .replace(/ı/g, 'i')
-      .replace(/ö/g, 'o')
-      .replace(/ç/g, 'c')
-      .replace(/[^a-z0-9_-]/g, '_')
-      .replace(/_+/g, '_')
-      .replace(/^_|_$/g, '')
-      .slice(0, 60) || 'kategori';
-
-    const prefix = category.slice(0, 20);
-
     // ── STRICT FREE LICENSE FILTER ──────────────────────────────────────────
     // Filter out sponsored advertisements and paid Unsplash+ items
     const cleanResults = results.filter((item: any) => {
@@ -211,41 +207,29 @@ export class UnsplashService {
       return true;
     }).slice(0, count);
 
-    // Parallel WebP conversion using Promise.all for fast processing
-    const photos: IUnsplashPhotoResult[] = await Promise.all(
-      cleanResults.map(async (item: any) => {
-        const originalUrl = item.urls.regular || item.urls.full || item.urls.raw;
-        const previewUrl = item.urls.small || item.urls.thumb || originalUrl;
-
-        let webpResult: IWebPResult | undefined;
-        if (convertWebp) {
-          try {
-            webpResult = await ImageService.convert(originalUrl, prefix, category);
-          } catch (err) {
-            console.warn(`WebP conversion failed for Unsplash photo ${item.id}:`, err);
-          }
-        }
-
-        return {
-          id: item.id,
-          alt_description: item.alt_description || item.description || null,
-          description: item.description || null,
-          photographer: {
-            name: item.user?.name || 'Bilinmiyor',
-            username: item.user?.username || '',
-            link: item.user?.links?.html || 'https://unsplash.com',
-          },
-          unsplash_url: item.links?.html || `https://unsplash.com/photos/${item.id}`,
-          original_url: originalUrl,
-          preview_url: previewUrl,
-          width: item.width,
-          height: item.height,
-          license: 'Unsplash Free (Ticari ve Kişisel Kullanım %100 Ücretsiz)',
-          is_free: true,
-          webp: webpResult,
-        };
-      })
-    );
+    // The API guidelines require the photos to be shown from Unsplash's own
+    // addresses, so nothing is copied to this server.
+    const photos: IUnsplashPhotoResult[] = cleanResults.map((item: any) => {
+      const originalUrl = item.urls.regular || item.urls.full || item.urls.raw;
+      return {
+        id: item.id,
+        alt_description: item.alt_description || item.description || null,
+        description: item.description || null,
+        photographer: {
+          name: item.user?.name || 'Bilinmiyor',
+          username: item.user?.username || '',
+          link: withReferral(item.user?.links?.html || 'https://unsplash.com'),
+        },
+        unsplash_url: withReferral(item.links?.html || `https://unsplash.com/photos/${item.id}`),
+        original_url: originalUrl,
+        preview_url: item.urls.small || item.urls.thumb || originalUrl,
+        download_location: item.links?.download_location || null,
+        width: item.width,
+        height: item.height,
+        license: 'Unsplash License',
+        is_free: true,
+      };
+    });
 
     return {
       query,
@@ -256,5 +240,15 @@ export class UnsplashService {
       quota_limit: quotaLimit,
       photos,
     };
+  }
+
+  /** Tells Unsplash a photo was chosen, which its API guidelines require. */
+  public static async trackDownload(location: unknown): Promise<void> {
+    if (!isDownloadLocation(location)) throw new ApiError(400, 'Geçersiz Unsplash indirme adresi.');
+    await axios.get(location, {
+      headers: { Authorization: `Client-ID ${this.getAccessKey()}`, 'Accept-Version': 'v1' },
+      timeout: 10000,
+      maxRedirects: 0,
+    });
   }
 }

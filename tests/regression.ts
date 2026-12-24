@@ -29,6 +29,7 @@ import { isForbiddenHostname, isPrivateIp, assertPublicUrl } from '../src/servic
 import { enqueueScrape, getScrapeQueue, getDiscoverQueue } from '../src/queue/scrape.queue';
 
 import { ScraperService } from '../src/services/scraper.service';
+import { isDownloadLocation } from '../src/services/unsplash.service';
 import { Scan } from '../src/models/Scan';
 import { insideArea, planCells } from '../src/services/scanPlan';
 import { parseTurkishAddress } from '../src/services/mapsParser';
@@ -256,4 +257,10 @@ test('captions, marketplaces and odd addresses are not mistaken for venue data',
   const old = (await Venue.findOne({ google_place_id: 'old' }).lean())!;
   assert.deepEqual([old.address.city, old.contacts.phone_numbers.length, old.contacts.emails], ['Hatay', 0, ['a@hs01.kep.tr']]);
   assert.equal(await repairStoredVenues(), 0);
+});
+
+test('the Unsplash key is only ever sent to the Unsplash download endpoint', () => {
+  assert.ok(isDownloadLocation('https://api.unsplash.com/photos/LBI7cgq3pbM/download?ixid=abc'));
+  for (const bad of ['https://evil.test/photos/a/download', 'http://api.unsplash.com/photos/a/download', 'https://api.unsplash.com@evil.test/photos/a/download',
+    'https://api.unsplash.com/me', 'https://api.unsplash.com/photos/a/../../me', 'x', null]) assert.equal(isDownloadLocation(bad), false, String(bad));
 });

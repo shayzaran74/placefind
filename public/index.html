@@ -185,7 +185,7 @@
     <!-- Görseller -->
     <section id="view-gorseller" class="view" hidden>
       <div class="head"><h1>Stok görsel</h1><p id="quota" class="muted"></p></div>
-      <p class="muted lead">Menüde fotoğrafı olmayan ürünler için Unsplash'ten ücretsiz lisanslı görsel bulun.</p>
+      <p class="muted lead">Menüde fotoğrafı olmayan ürünler için Unsplash'ten ücretsiz lisanslı görsel bulun. Bunlar temsili fotoğraflardır; menünüzde belirtin.</p>
       <form id="photoForm" class="filters">
         <label class="grow">Konu<input type="search" name="query" required placeholder="limonata, künefe, latte"></label>
         <label>Adet<input name="count" type="number" min="1" max="30" value="10"></label>
@@ -195,7 +195,6 @@
             <option value="portrait">Dikey</option><option value="squarish">Kare</option>
           </select>
         </label>
-        <label class="check"><input type="checkbox" name="convert_webp" checked> WebP olarak kaydet</label>
         <button class="btn primary">Görsel bul</button>
       </form>
       <div id="photos" aria-live="polite"></div>

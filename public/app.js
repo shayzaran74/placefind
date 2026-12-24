@@ -705,15 +705,19 @@ onSubmit($('#photoForm'), async (data) => {
   const host = $('#photos');
   host.innerHTML = '<p class="muted">Görseller aranıyor…</p>';
   try {
-    const { data: result } = await api('/photos/unsplash', { method: 'POST', body: { ...data, count: Number(data.count), convert_webp: Boolean(data.convert_webp) } });
+    const { data: result } = await api('/photos/unsplash', { method: 'POST', body: { ...data, count: Number(data.count) } });
     if (result.remaining_quota != null) $('#quota').textContent = `Bu saat kalan arama: ${result.remaining_quota}`;
     host.innerHTML = result.photos.length ? `<div class="gallery">${result.photos.map((photo) => {
-      const url = photo.webp?.url || photo.original_url;
+      const url = photo.original_url;
+      // Unsplash's image server converts and names the file itself.
+      const file = new URL(url);
+      file.searchParams.set('fm', 'webp');
+      file.searchParams.set('dl', `${photo.id}.webp`);
       const credit = photo.photographer || {};
       return `<figure><img src="${esc(safeUrl(url))}" alt="${esc(photo.alt_description || data.query)}" loading="lazy">
         <figcaption><span>${link(credit.link, credit.name)} / ${link(photo.unsplash_url, 'Unsplash')}</span>
-          <a href="${esc(safeUrl(url))}" download="${esc(photo.webp?.filename || `${photo.id}.jpg`)}" target="_blank" rel="noopener">İndir</a>
-          <button type="button" class="link" data-copy="${esc(url)}">Adresi kopyala</button></figcaption></figure>`;
+          <a href="${esc(safeUrl(file.href))}" data-chosen="${esc(photo.download_location || '')}" target="_blank" rel="noopener">İndir</a>
+          <button type="button" class="link" data-chosen="${esc(photo.download_location || '')}" data-copy="${esc(url)}">Adresi kopyala</button></figcaption></figure>`;
     }).join('')}</div>` : empty('Görsel bulunamadı', 'Unsplash İngilizce etiketlenir; İngilizcesini deneyin: salad, soup, dessert.');
   } catch (error) {
     host.innerHTML = '';
@@ -721,7 +725,9 @@ onSubmit($('#photoForm'), async (data) => {
   }
 });
 $('#photos').addEventListener('click', async (event) => {
-  const url = event.target.dataset.copy;
+  const { copy: url, chosen } = event.target.dataset;
+  // Unsplash counts downloads for its photographers; a miss must not block the user.
+  if (chosen) api('/photos/unsplash/download', { method: 'POST', body: { download_location: chosen } }).catch(() => {});
   if (!url) return;
   try {
     await navigator.clipboard.writeText(new URL(url, location.origin).href);
