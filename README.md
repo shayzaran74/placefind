@@ -187,7 +187,7 @@ npx ts-node tests/livemenu.ts https://menu.barispide1998.com/  # adresten alım
 | `GET /api/v1/venues/menu-items?q=` | Ürün fiyat karşılaştırması |
 | `POST /api/v1/venues/bulk` | `{ids, action: refresh \| delete \| crm_status, value}` |
 | `GET /api/v1/venues/jobs?ids=` | Verilen işler veya son işler |
-| `PATCH /api/v1/venues/:id` | İletişim düzeltme; `crm: {status, notes, tags}` |
+| `PATCH /api/v1/venues/:id` | İletişim düzeltme; `crm: {status, notes, tags}` (`status: do_not_contact` = iletişime geçme) |
 | `GET /api/v1/venues/jobs/:jobId` | Kuyruk işi durumu |
 | `GET /api/v1/venues/:id` | Tek mekan |
 | `GET /api/v1/venues/:id/export` | Tek mekan dışa aktarımı |
@@ -200,7 +200,8 @@ Filtre parametreleri (`list` ve `export` ortak): `q`, `city`, `district`, `type`
 `provider` (QR menü platformu), `provider_name` (veri sağlayıcı), `source`
 (`web_menu` = adresten alınan),
 `status`, `has_qr_menu`, `has_website`, `has_email`,
-`supports_online_ordering`, `has_phone`, `has_menu`, `crm_status`, `tag`,
+`supports_online_ordering`, `has_phone`, `phone_type` (`mobile` | `landline` | `service`),
+`contactable=true` (iletişime geçme işaretliler hariç), `has_menu`, `crm_status`, `tag`,
 `min_lead_score`, `ids`, `view=summary` (menüsüz hafif liste), `min_rating`, `sort`, `order`, `page`, `limit`.
 
 `POST /search` gövdesi: `lat`, `lng`, `radius`, `keyword`, `query`, `city`,
@@ -220,6 +221,16 @@ curl -X POST http://localhost:3000/api/v1/venues/within \
 # E-postası olan İstanbul mekanlarını CSV olarak dışa aktar
 curl "http://localhost:3000/api/v1/venues/export?format=csv&city=İstanbul&has_email=true" -o leads.csv
 ```
+
+## İletişim bilgisi kaynağı ve ret kaydı
+
+- `contacts.sources`: her telefon ve e-postanın nerede (`origin`, `url`) ve ne
+  zaman (`first_seen_at`, `last_seen_at`) görüldüğü. Bu alandan önce kaydedilen
+  değerlerin kaynağı tahmin edilmez; "Yeniden tara" sitede bulunanları, "Kayıtlı
+  mekanları da yeniden tara" seçili bölge taraması Google'dakileri tamamlar.
+- `crm.status: do_not_contact`: tarama bu işareti değiştirmez, toplu durum
+  değişikliği ve silme işaretli mekanları atlar, dışa aktarımlarda telefon ve
+  e-posta boş bırakılır. İşaret yalnızca tek mekan üzerinden kaldırılır.
 
 ## Veri sağlayıcılığı (provenance)
 

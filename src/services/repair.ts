@@ -2,6 +2,7 @@ import { Venue } from '../models/Venue';
 import { isListingSite, listingContacts, splitUnpricedMenu } from './dataQuality';
 import { parseTurkishAddress } from './mapsParser';
 import { scoreLead } from './leadScore';
+import { mergeContactSources } from './contactPolicy';
 
 /**
  * Corrects rows written before the matching extraction bugs were fixed.
@@ -42,6 +43,7 @@ export async function repairStoredVenues(): Promise<number> {
         if (!manual.has('contacts.phone_numbers')) venue.set('contacts.phone_numbers', []);
         if (!manual.has('contacts.emails')) venue.set('contacts.emails', kept);
         venue.set('contacts.social_media', {});
+        venue.set('contacts.sources', mergeContactSources(venue.contacts.sources, [], venue.contacts));
       }
     }
     if (venue.data_source === 'maps_scraper') {

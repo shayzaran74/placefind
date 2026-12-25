@@ -10,6 +10,21 @@ export type DataSource =
   | 'mock'
   | 'manual';
 
+export type ContactKind = 'phone' | 'email';
+/** 'website' is the venue's own page or profile; 'manual' was typed in by the operator. */
+export type ContactOrigin = DataSource | 'website';
+
+/** One place a stored phone or e-mail was seen; a value may have several. */
+export interface IContactSource {
+  kind: ContactKind;
+  value: string;
+  origin: ContactOrigin;
+  /** The page it was read from, when there is one. */
+  url?: string;
+  first_seen_at: Date;
+  last_seen_at: Date;
+}
+
 export interface IMenuItem {
   item_id: string;
   name: string;
@@ -65,6 +80,8 @@ export interface IVenueDocument extends Document {
   contacts: {
     phone_numbers: string[];
     emails: string[];
+    /** Answers "where did you get my number?"; absent for values stored before it existed. */
+    sources?: IContactSource[];
     website_url?: string;
     social_media?: {
       instagram?: string;
@@ -127,6 +144,8 @@ export interface IVenueDocument extends Document {
     notes?: string;
     tags?: string[];
     updated_at?: Date;
+    /** When the venue asked not to be contacted; set only while it stands. */
+    opted_out_at?: Date;
   };
   /** Digital-menu sales potential, derived on every enrichment and edit. */
   lead?: { score: number; reasons: string[] };
@@ -136,7 +155,7 @@ export interface IVenueDocument extends Document {
   updated_at: Date;
 }
 
-export const CRM_STATUSES = ['new', 'contacted', 'interested', 'won', 'lost'] as const;
+export const CRM_STATUSES = ['new', 'contacted', 'interested', 'won', 'lost', 'do_not_contact'] as const;
 export type CrmStatus = (typeof CRM_STATUSES)[number];
 
 const MenuItemSchema = new Schema<IMenuItem>(
@@ -207,6 +226,20 @@ const VenueSchema = new Schema<IVenueDocument>(
     contacts: {
       phone_numbers: [{ type: String }],
       emails: [{ type: String }],
+      sources: {
+        type: [
+          {
+            _id: false,
+            kind: { type: String, enum: ['phone', 'email'], required: true },
+            value: { type: String, required: true },
+            origin: { type: String, required: true },
+            url: { type: String },
+            first_seen_at: { type: Date, required: true },
+            last_seen_at: { type: Date, required: true },
+          },
+        ],
+        default: undefined,
+      },
       website_url: { type: String },
       social_media: {
         instagram: { type: String },
@@ -276,6 +309,7 @@ const VenueSchema = new Schema<IVenueDocument>(
       notes: { type: String },
       tags: { type: [String], default: undefined },
       updated_at: { type: Date },
+      opted_out_at: { type: Date },
     },
     lead: {
       score: { type: Number },

@@ -9,6 +9,8 @@ import { searchPlaces, providerStatus, getProvider } from '../providers';
 import { EnrichmentService } from '../services/enrichment.service';
 import { ExporterService, ExportFormat, EXPORT_FORMATS } from '../services/exporter.service';
 import { ScraperService } from '../services/scraper.service';
+import { ScannerService } from '../services/scanner.service';
+import { isOptedOut, mergeContactSources, PHONE_PATTERNS, PHONE_TYPES, PhoneType } from '../services/contactPolicy';
 import { scoreLead } from '../services/leadScore';
 import { turkishPattern } from '../services/textMatch';
 import { isForbiddenHostname } from '../services/netGuard';
@@ -116,6 +118,13 @@ function buildFilter(query: Record<string, any>): FilterQuery<IVenueDocument> {
   if (query.ids) filter._id = { $in: objectIds(query.ids) };
   if (query.tag) filter['crm.tags'] = String(query.tag);
   if (query.min_lead_score) filter['lead.score'] = { $gte: num(query.min_lead_score, 0) };
+  const type = query.phone_type as PhoneType | undefined;
+  if (type) {
+    if (!PHONE_TYPES.includes(type)) throw new ApiError(400, `phone_type must be one of ${PHONE_TYPES.join(', ')}`);
+    filter['contacts.phone_numbers'] = PHONE_PATTERNS[type];
+  }
+
+  if (bool(query.contactable)) filter['crm.status'] = { $ne: 'do_not_contact' };
   // Venues stored before the pipeline existed carry no status: they are new.
   if (query.crm_status) {
     filter['crm.status'] = query.crm_status === 'new' ? { $in: ['new', null] } : String(query.crm_status);
@@ -246,6 +255,9 @@ function refreshInput(venue: IVenueDocument): { place: IGooglePlaceRaw; preferSc
     preferScannedName: venue.name === host,
   };
 }
+
+/** Deleting an opted-out venue would let the next scan bring it back as a fresh lead. */
+const NOT_OPTED_OUT = { 'crm.status': { $ne: 'do_not_contact' } };
 
 export class VenueController {
   /**
@@ -870,19 +882,35 @@ export class VenueController {
       manual.add(path);
     };
 
+    const before = {
+      phones: Array.from(venue.contacts?.phone_numbers || []),
+      emails: Array.from(venue.contacts?.emails || []),
+    };
+
     if (body.name !== undefined) {
       const name = String(body.name).trim().slice(0, 200);
       if (!name) throw new ApiError(400, 'name cannot be empty');
       correct('name', name);
     }
     if (body.phone_numbers !== undefined) {
-      correct('contacts.phone_numbers', textList(body.phone_numbers, 'phone_numbers'));
+      const phones = textList(body.phone_numbers, 'phone_numbers').map((p) => ScannerService.normalizePhone(p) || p);
+      correct('contacts.phone_numbers', Array.from(new Set(phones)));
     }
     if (body.emails !== undefined) {
       const emails = textList(body.emails, 'emails');
       const invalid = emails.find((email) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
       if (invalid) throw new ApiError(400, `"${invalid}" is not a valid email address`);
       correct('contacts.emails', emails);
+    }
+    if (body.phone_numbers !== undefined || body.emails !== undefined) {
+      const { phone_numbers = [], emails = [], sources } = venue.contacts;
+      const typed = (kind: 'phone' | 'email', values: string[], before: string[]) =>
+        values.filter((value) => !before.includes(value)).map((value) => ({ kind, value, origin: 'manual' as const }));
+      venue.set('contacts.sources', mergeContactSources(
+        sources,
+        [...typed('phone', phone_numbers, before.phones), ...typed('email', emails, before.emails)],
+        { phone_numbers, emails }
+      ));
     }
 
     if (body.crm !== undefined) {
@@ -891,6 +919,8 @@ export class VenueController {
         if (!CRM_STATUSES.includes(status)) {
           throw new ApiError(400, `crm.status must be one of ${CRM_STATUSES.join(', ')}`);
         }
+        if (status !== 'do_not_contact') venue.set('crm.opted_out_at', undefined);
+        else if (!isOptedOut(venue)) venue.set('crm.opted_out_at', new Date());
         venue.set('crm.status', status);
       }
       if (notes !== undefined) venue.set('crm.notes', String(notes).slice(0, 5000));
@@ -912,8 +942,8 @@ export class VenueController {
     const selection = { _id: { $in: ids } };
 
     if (action === 'delete') {
-      const { deletedCount } = await Venue.deleteMany(selection);
-      res.json({ status: 'success', affected: deletedCount });
+      const { deletedCount } = await Venue.deleteMany({ ...selection, ...NOT_OPTED_OUT });
+      res.json({ status: 'success', affected: deletedCount, skipped: await Venue.countDocuments(selection) });
       return;
     }
 
@@ -921,10 +951,17 @@ export class VenueController {
       if (!CRM_STATUSES.includes(value)) {
         throw new ApiError(400, `value must be one of ${CRM_STATUSES.join(', ')}`);
       }
-      const { matchedCount } = await Venue.updateMany(selection, {
-        $set: { 'crm.status': value, 'crm.updated_at': new Date() },
+      const now = new Date();
+      const total = await Venue.countDocuments(selection);
+      // A refusal is lifted one venue at a time, never swept away by a bulk edit.
+      const { matchedCount } = await Venue.updateMany({ ...selection, ...NOT_OPTED_OUT }, {
+        $set: {
+          'crm.status': value,
+          'crm.updated_at': now,
+          ...(value === 'do_not_contact' ? { 'crm.opted_out_at': now } : {}),
+        },
       });
-      res.json({ status: 'success', affected: matchedCount });
+      res.json({ status: 'success', affected: matchedCount, skipped: total - matchedCount });
       return;
     }
 
@@ -1044,8 +1081,11 @@ export class VenueController {
   public static deleteVenue = asyncHandler(async (req: Request, res: Response) => {
     if (!mongoose.isValidObjectId(req.params.id)) throw new ApiError(400, 'Invalid venue id');
 
-    const venue = await Venue.findByIdAndDelete(req.params.id);
-    if (!venue) throw new ApiError(404, 'Venue not found');
+    const venue = await Venue.findOneAndDelete({ _id: req.params.id, ...NOT_OPTED_OUT });
+    if (!venue) {
+      if (!(await Venue.exists({ _id: req.params.id }))) throw new ApiError(404, 'Venue not found');
+      throw new ApiError(409, 'Bu mekan "İletişime geçme" işaretli. Silinirse sonraki tarama onu işaretsiz olarak geri getirir. Bilgilerini kaldırmak için telefon ve e-posta alanlarını boşaltın.');
+    }
 
     res.json({ status: 'success', message: `Venue "${venue.name}" deleted` });
   });

@@ -17,8 +17,18 @@ const money = (value, currency) => {
   }
 };
 const date = (value) => (value ? new Date(value).toLocaleString('tr-TR', { dateStyle: 'medium', timeStyle: 'short' }) : '');
+const day = (value) => new Date(value).toLocaleDateString('tr-TR', { dateStyle: 'medium' });
 
-const CRM = { new: 'Yeni', contacted: 'Arandı', interested: 'İlgileniyor', won: 'Müşteri oldu', lost: 'Olumsuz' };
+const CRM = { new: 'Yeni', contacted: 'Arandı', interested: 'İlgileniyor', won: 'Müşteri oldu', lost: 'Olumsuz', do_not_contact: 'İletişime geçme' };
+const ORIGINS = {
+  maps_scraper: 'Google Haritalar', google_places: 'Google Haritalar', outscraper: 'Google Haritalar (Outscraper)',
+  apify: 'Google Haritalar (Apify)', website: 'Kendi sayfası', manual: 'Elle girildi', mock: 'Örnek veri',
+};
+const phoneTag = (phone) => {
+  if (/^\+905\d{9}$/.test(phone)) return '<span class="tag warn">Cep</span>';
+  if (/^\+90[2-4]\d{9}$/.test(phone)) return '<span class="tag good">Sabit hat</span>';
+  return /^\+90[89]\d{9}$/.test(phone) ? '<span class="tag good">Santral</span>' : '';
+};
 const REASONS = {
   no_qr_menu: 'QR menüsü yok', no_website: 'Web sitesi yok', website_down: 'Sitesi açılmıyor',
   no_online_ordering: 'Online siparişi yok', has_phone: 'Telefonu var', has_email: 'E-postası var',
@@ -34,8 +44,9 @@ const SEGMENTS = [
   ['QR menüsü yok', { has_qr_menu: false }],
   ['Web sitesi yok', { has_website: false }],
   ['Başka platform kullanıyor', { has_qr_menu: true }],
-  ['Telefonu olanlar', { has_phone: true }],
-  ['E-postası olanlar', { has_email: true }],
+  ['Telefonu olanlar', { has_phone: true, contactable: true }],
+  ['Sabit hattı olanlar', { phone_type: 'landline', contactable: true }],
+  ['E-postası olanlar', { has_email: true, contactable: true }],
   ['Menüsü alınanlar', { has_menu: true }],
 ];
 
@@ -104,6 +115,8 @@ function venueRow(venue) {
   const place = [venue.address?.district, venue.address?.city].filter(Boolean).join(', ') || venue.address?.formatted;
   const cover = safeUrl(venue.cover_image);
   const crm = venue.crm?.status || 'new';
+  const optedOut = crm === 'do_not_contact';
+  const phone = contacts.phone_numbers?.[0];
   return `<tr>
     <td class="cell-check"><input type="checkbox" data-select="${venue._id}" aria-label="${esc(venue.name)} seç" ${state.selected.has(venue._id) ? 'checked' : ''}></td>
     <td><div class="venue">
@@ -117,10 +130,11 @@ function venueRow(venue) {
     <td class="hide-sm nowrap">${venue.rating ? `${number.format(venue.rating)} <span class="sub">${number.format(venue.user_ratings_total || 0)} yorum</span>` : '<span class="muted">Yok</span>'}</td>
     <td class="hide-sm">${presence.has_qr_menu ? `<span class="tag">${esc(presence.qr_menu_provider || 'Var')}</span>` : '<span class="muted">Yok</span>'}</td>
     <td class="hide-sm nowrap">${venue.menu?.item_count ? `${number.format(venue.menu.item_count)} ürün` : ['queued', 'processing'].includes(venue.enrichment?.status) ? '<span class="muted">İnceleniyor</span>' : '<span class="muted">Yok</span>'}</td>
-    <td class="hide-sm nowrap">${contacts.phone_numbers?.[0] ? `<a href="tel:${esc(contacts.phone_numbers[0])}">${esc(contacts.phone_numbers[0])}</a>` : ''}
-      ${contacts.emails?.[0] ? `<span class="sub">${esc(contacts.emails[0])}</span>` : ''}
-      ${!contacts.phone_numbers?.length && !contacts.emails?.length ? '<span class="muted">Yok</span>' : ''}</td>
-    <td><select data-crm="${venue._id}" aria-label="${esc(venue.name)} satış durumu">${crmOptions(crm)}</select></td>
+    <td class="hide-sm nowrap">${optedOut ? '<span class="tag bad">İletişime geçme</span>' : ''}
+      ${phone && !optedOut ? `<a href="tel:${esc(phone)}">${esc(phone)}</a> ${phoneTag(phone)}` : ''}
+      ${contacts.emails?.[0] && !optedOut ? `<span class="sub">${esc(contacts.emails[0])}</span>` : ''}
+      ${!optedOut && !phone && !contacts.emails?.length ? '<span class="muted">Yok</span>' : ''}</td>
+    <td><select data-crm="${venue._id}" aria-label="${esc(venue.name)} satış durumu" ${optedOut ? 'disabled title="Bu işaret yalnızca mekan detayından kaldırılır"' : ''}>${crmOptions(crm)}</select></td>
   </tr>`;
 }
 const crmOptions = (current) => Object.entries(CRM)
@@ -248,6 +262,7 @@ $('#venues').addEventListener('change', async ({ target }) => {
     try {
       await api(`/venues/${target.dataset.crm}`, { method: 'PATCH', body: { crm: { status: target.value } } });
       toast(`Durum: ${CRM[target.value]}`);
+      if (target.value === 'do_not_contact') loadVenues({ page: state.page, quiet: true });
     } catch (error) {
       fail(error);
       loadVenues({ page: state.page, quiet: true });
@@ -268,6 +283,7 @@ exportMenu.addEventListener('click', (event) => {
 document.addEventListener('click', (event) => { if (!event.target.closest('.menu-wrap')) toggleExport(false); });
 document.addEventListener('keydown', (event) => { if (event.key === 'Escape') toggleExport(false); });
 
+const skippedText = ({ skipped }) => (skipped ? `. ${skipped} mekan "İletişime geçme" işaretli olduğu için atlandı` : '');
 $('#bulkbar').addEventListener('click', async (event) => {
   const action = event.target.dataset.bulk;
   if (!action) return;
@@ -278,7 +294,7 @@ $('#bulkbar').addEventListener('click', async (event) => {
   try {
     const result = await api('/venues/bulk', { method: 'POST', body: { ids, action } });
     if (action === 'refresh') track(`${ids.length} mekan yeniden taranıyor`, result.job_ids);
-    else toast(`${result.affected} mekan silindi`);
+    else toast(`${result.affected} mekan silindi${skippedText(result)}`);
     clearSelection();
     refreshAll();
   } catch (error) { fail(error); }
@@ -289,7 +305,7 @@ $('#bulkStatus').addEventListener('change', async ({ target }) => {
   if (!value) return;
   try {
     const result = await api('/venues/bulk', { method: 'POST', body: { ids: [...state.selected], action: 'crm_status', value } });
-    toast(`${result.affected} mekan: ${CRM[value]}`);
+    toast(`${result.affected} mekan: ${CRM[value]}${skippedText(result)}`);
     clearSelection();
     refreshAll();
   } catch (error) { fail(error); }
@@ -316,6 +332,12 @@ function drawerHtml(venue) {
   const contacts = venue.contacts || {};
   const presence = venue.digital_presence || {};
   const [lng, lat] = venue.location?.coordinates || [];
+  const optedOut = venue.crm?.status === 'do_not_contact';
+  const sources = (value) => {
+    const rows = (contacts.sources || []).filter((source) => source.value === value).map((source) =>
+      `${link(source.url, ORIGINS[source.origin]) || esc(ORIGINS[source.origin] || source.origin)}, ${esc(day(source.first_seen_at))}`);
+    return `<span class="sub">${rows.length ? `Kaynak: ${rows.join(' · ')}` : 'Kaynağı kayıtlı değil'}</span>`;
+  };
   const phone = contacts.phone_numbers?.[0];
   const mobile = contacts.phone_numbers?.find((value) => /^\+905\d{9}$/.test(value));
   const mail = contacts.emails?.[0];
@@ -325,8 +347,8 @@ function drawerHtml(venue) {
   const social = Object.entries(contacts.social_media || {}).map(([name, url]) => link(url, name[0].toUpperCase() + name.slice(1))).filter(Boolean);
   const facts = [
     ['Adres', esc(venue.address?.formatted)],
-    ['Telefon', (contacts.phone_numbers || []).map((p) => `<a href="tel:${esc(p)}">${esc(p)}</a>`).join('<br>')],
-    ['E-posta', (contacts.emails || []).map((e) => `<a href="mailto:${esc(e)}">${esc(e)}</a>`).join('<br>')],
+    ['Telefon', (contacts.phone_numbers || []).map((p) => `${optedOut ? esc(p) : `<a href="tel:${esc(p)}">${esc(p)}</a>`} ${phoneTag(p)}${sources(p)}`).join('')],
+    ['E-posta', (contacts.emails || []).map((e) => `${optedOut ? esc(e) : `<a href="mailto:${esc(e)}">${esc(e)}</a>`}${sources(e)}`).join('')],
     ['Web sitesi', link(contacts.website_url)],
     ['QR menü', presence.has_qr_menu ? `${esc(presence.qr_menu_provider || 'Var')} ${link(presence.qr_menu_url, 'Aç')}` : 'Yok'],
     ['Online sipariş', (presence.ordering_channels || []).map((c) => link(c.url, c.name) || esc(c.name)).join(', ') || 'Yok'],
@@ -345,12 +367,13 @@ function drawerHtml(venue) {
     </header>
     <div class="body">
       <div class="actions">
-        ${phone ? `<a class="btn primary" href="tel:${esc(phone)}">Ara</a>` : ''}
-        ${mobile ? `<a class="btn" href="https://wa.me/${mobile.slice(1)}" target="_blank" rel="noopener noreferrer">WhatsApp</a>` : ''}
-        ${mail ? `<a class="btn" href="mailto:${esc(mail)}">E-posta yaz</a>` : ''}
+        ${phone && !optedOut ? `<a class="btn primary" href="tel:${esc(phone)}">Ara</a>` : ''}
+        ${mobile && !optedOut ? `<a class="btn" href="https://wa.me/${mobile.slice(1)}" target="_blank" rel="noopener noreferrer">WhatsApp</a>` : ''}
+        ${mail && !optedOut ? `<a class="btn" href="mailto:${esc(mail)}">E-posta yaz</a>` : ''}
         <a class="btn" href="${esc(mapUrl)}" target="_blank" rel="noopener noreferrer">Haritada aç</a>
         <button type="button" class="btn" data-act="refresh">Yeniden tara</button>
       </div>
+      ${optedOut ? `<p class="notice bad">Bu mekan kendisiyle iletişime geçilmesini istemiyor${venue.crm.opted_out_at ? ` (${esc(day(venue.crm.opted_out_at))})` : ''}. Aramayın, mesaj göndermeyin. Dışa aktarılan listelerde telefonu ve e-postası yer almaz.</p>` : ''}
       ${venue.enrichment?.error ? `<p class="notice">Son taramada eksik kalanlar: ${esc(venue.enrichment.error)}</p>` : ''}
 
       <section><h3>Satış potansiyeli: ${venue.lead?.score ?? 0} / 100</h3>
@@ -428,7 +451,7 @@ drawer.addEventListener('submit', async (event) => {
   try {
     await api(`/venues/${drawer.dataset.id}`, { method: 'PATCH', body });
     toast('Kaydedildi');
-    if (form.dataset.form === 'facts') openVenue(drawer.dataset.id);
+    openVenue(drawer.dataset.id);
     refreshAll();
   } catch (error) { fail(error); }
 });

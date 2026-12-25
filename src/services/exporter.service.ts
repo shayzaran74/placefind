@@ -1,6 +1,7 @@
 import { create } from 'xmlbuilder2';
 import { IVenueDocument } from '../models/Venue';
 import { config } from '../config';
+import { isOptedOut, phoneType } from './contactPolicy';
 
 export type ExportFormat = 'json' | 'xml' | 'csv' | 'menu_csv';
 export const EXPORT_FORMATS: ExportFormat[] = ['json', 'xml', 'csv', 'menu_csv'];
@@ -67,8 +68,7 @@ export class ExporterService {
         postal_code: plainVenue.address?.postal_code,
       },
       contacts: {
-        phone_numbers: plainVenue.contacts?.phone_numbers || [],
-        emails: plainVenue.contacts?.emails || [],
+        ...this.reachableContacts(plainVenue),
         website_url: plainVenue.contacts?.website_url,
         social_media: plainVenue.contacts?.social_media || {},
       },
@@ -123,6 +123,12 @@ export class ExporterService {
     };
   }
 
+  /** An export feeds call and mailing lists, so a venue that opted out leaves without its numbers. */
+  private static reachableContacts(venue: Partial<IVenueDocument>) {
+    const { phone_numbers = [], emails = [], sources = [] } = (!isOptedOut(venue) && venue.contacts) || {};
+    return { phone_numbers, emails, sources };
+  }
+
   public static toJSON(venue: IVenueDocument): string {
     return this.manyToJSON([venue]);
   }
@@ -175,8 +181,9 @@ export class ExporterService {
       locationNode.up();
 
       const contactsNode = venueNode.ele('contacts');
-      for (const email of venue.contacts?.emails || []) contactsNode.ele('email').txt(email).up();
-      for (const phone of venue.contacts?.phone_numbers || []) contactsNode.ele('phone').txt(phone).up();
+      const { phone_numbers, emails } = this.reachableContacts(venue);
+      for (const email of emails) contactsNode.ele('email').txt(email).up();
+      for (const phone of phone_numbers) contactsNode.ele('phone', { type: phoneType(phone) || 'other' }).txt(phone).up();
       if (venue.contacts?.website_url) contactsNode.ele('website').txt(venue.contacts.website_url).up();
       const social = venue.contacts?.social_media || {};
       for (const [platform, url] of Object.entries(social)) {
@@ -321,11 +328,15 @@ export class ExporterService {
       'crm_status',
       'crm_tags',
       'crm_notes',
+      'mobile_phones',
+      'other_phones',
+      'contact_sources',
     ];
 
     const rows = venues.map((venue) => {
       const categories = venue.menu?.categories || [];
       const itemCount = categories.reduce((sum, c) => sum + (c.items?.length || 0), 0);
+      const { phone_numbers, emails, sources } = this.reachableContacts(venue);
 
       return [
         String(venue._id),
@@ -339,8 +350,8 @@ export class ExporterService {
         venue.address?.city,
         venue.address?.district,
         venue.address?.formatted,
-        (venue.contacts?.phone_numbers || []).join(' | '),
-        (venue.contacts?.emails || []).join(' | '),
+        phone_numbers.join(' | '),
+        emails.join(' | '),
         venue.contacts?.website_url,
         venue.contacts?.social_media?.instagram,
         venue.digital_presence?.has_website,
@@ -360,6 +371,11 @@ export class ExporterService {
         venue.crm?.status,
         (venue.crm?.tags || []).join(' | '),
         venue.crm?.notes,
+        phone_numbers.filter((phone) => phoneType(phone) === 'mobile').join(' | '),
+        phone_numbers.filter((phone) => phoneType(phone) !== 'mobile').join(' | '),
+        sources
+          .map((s) => [s.origin, s.url, s.first_seen_at.toISOString().slice(0, 10), s.value].filter(Boolean).join(' '))
+          .join(' | '),
       ]
         .map(this.csvCell)
         .join(',');

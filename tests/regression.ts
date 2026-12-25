@@ -111,6 +111,61 @@ test('hand-corrected fields and CRM state survive a re-scan', async () => {
   assert.equal((await call('PATCH', `/api/v1/venues/${id}`, { emails: ['bozuk'] })).status, 400);
 });
 
+test('contacts keep their source, and an opt-out holds', async () => {
+  const at = (rows: any[], value: string) => rows.filter((s) => s.value === value).map((s) => s.origin);
+  const place = { ...PLACE, place_id: 'src' };
+  await EnrichmentService.storeDiscovered(place, 'maps_scraper', 'maps_scraper');
+  const stub = (await Venue.findOne({ google_place_id: 'src' }).lean())!;
+  const id = String(stub._id);
+  assert.deepEqual(at(stub.contacts.sources!, '+902165551122'), ['maps_scraper']);
+
+  const { ScannerService } = await import('../src/services/scanner.service');
+  const scanWebsite = ScannerService.scanWebsite;
+  ScannerService.scanWebsite = async () => ({
+    ...(await scanWebsite.call(ScannerService)), phone_numbers: ['+902165551122', '+905330000000'], emails: ['info@kafe.test'],
+  });
+  try {
+    await EnrichmentService.enrichPlace({ ...place, website: 'https://kafe.invalid/' }, 'maps_scraper', { force: true });
+  } finally { ScannerService.scanWebsite = scanWebsite; }
+  let venue = (await Venue.findById(id).lean())!;
+  assert.deepEqual(at(venue.contacts.sources!, '+902165551122'), ['maps_scraper', 'website']);
+  assert.deepEqual(at(venue.contacts.sources!, 'info@kafe.test'), ['website']);
+  assert.equal(venue.contacts.sources!.find((s) => s.kind === 'email')!.url, 'https://kafe.invalid/');
+  assert.equal(+venue.contacts.sources![0].first_seen_at, +stub.contacts.sources![0].first_seen_at);
+
+  // Hand entry: normalised, sourced, and removed values leave no trace.
+  await call('PATCH', `/api/v1/venues/${id}`, { phone_numbers: ['+902165551122', '0532 999 88 77'] });
+  venue = (await Venue.findById(id).lean())!;
+  assert.deepEqual(at(venue.contacts.sources!, '+905329998877'), ['manual']);
+  assert.deepEqual(at(venue.contacts.sources!, '+905330000000'), []);
+
+  const total = async (query: string) => (await call('GET', `/api/v1/venues?${query}`)).json.pagination.total;
+  assert.equal(await total(`ids=${id}&phone_type=mobile`), 1);
+  assert.equal(await total(`ids=${id}&phone_type=service`), 0);
+  assert.equal((await call('GET', '/api/v1/venues?phone_type=x')).status, 400);
+  const csv = async () => (await call('GET', `/api/v1/venues/${id}/export?format=csv`)).text;
+  assert.match(await csv(), /,\+905329998877,\+902165551122,maps_scraper /);
+
+  await call('PATCH', `/api/v1/venues/${id}`, { crm: { status: 'do_not_contact' } });
+  await EnrichmentService.enrichPlace(place, 'maps_scraper', { force: true });
+  venue = (await Venue.findById(id).lean())!;
+  assert.equal(venue.crm?.status, 'do_not_contact');
+  assert.ok(venue.crm?.opted_out_at);
+  assert.equal(await total(`ids=${id}&contactable=true`), 0);
+  for (const format of ['csv', 'json', 'xml']) {
+    const { text } = await call('GET', `/api/v1/venues/${id}/export?format=${format}`);
+    assert.doesNotMatch(text, /2165551122|5329998877|info@kafe/, format);
+  }
+  const bulk = async (body: object) => (await call('POST', '/api/v1/venues/bulk', { ids: [id], ...body })).json;
+  assert.deepEqual(await bulk({ action: 'crm_status', value: 'contacted' }), { status: 'success', affected: 0, skipped: 1 });
+  assert.deepEqual(await bulk({ action: 'delete' }), { status: 'success', affected: 0, skipped: 1 });
+  assert.equal((await call('DELETE', `/api/v1/venues/${id}`)).status, 409);
+
+  await call('PATCH', `/api/v1/venues/${id}`, { crm: { status: 'new' } });
+  assert.equal((await Venue.findById(id).lean())!.crm?.opted_out_at, undefined);
+  assert.equal((await call('DELETE', `/api/v1/venues/${id}`)).status, 200);
+});
+
 test('Turkish search ignores İ/i/ı differences', async () => {
   for (const query of ['city=istanbul', 'city=ISTANBUL', 'district=kadikoy', 'q=dogru%20isim']) {
     assert.equal((await call('GET', `/api/v1/venues?${query}`)).json.pagination.total, 1, query);

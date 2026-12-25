@@ -7,6 +7,7 @@ import { ScraperService } from './scraper.service';
 import { ImageService } from './image.service';
 import { GeocoderService } from './geocoder.service';
 import { scoreLead } from './leadScore';
+import { mergeContactSources } from './contactPolicy';
 import { config } from '../config';
 
 import { isListingSite, isMarketplace, isSearchPage, listingContacts, splitUnpricedMenu } from './dataQuality';
@@ -74,6 +75,11 @@ export class EnrichmentService {
       provider,
       enrichment: { status: 'queued' },
     };
+    row.contacts.sources = mergeContactSources(
+      undefined,
+      row.contacts.phone_numbers.map((value: string) => ({ kind: 'phone', value, origin: source })),
+      row.contacts
+    );
     // No QR/ordering verdict yet, so score only what is known.
     row.lead = scoreLead({
       ...row, digital_presence: { ...row.digital_presence, has_qr_menu: true, supports_online_ordering: true },
@@ -358,6 +364,19 @@ export class EnrichmentService {
       const kept = keys.reduce((node: any, key) => node?.[key], previous);
       if (target && kept) target[last] = kept[last];
     }
+    // After the manual fields: only what is actually stored needs a source.
+    const onSite = { origin: 'website' as const, url: readable };
+    payload.contacts.sources = mergeContactSources(
+      previous?.contacts?.sources,
+      [
+        ...(googlePhone
+          ? [{ kind: 'phone' as const, value: ScannerService.normalizePhone(googlePhone) || googlePhone, origin: source }]
+          : []),
+        ...scan.phone_numbers.map((value) => ({ kind: 'phone' as const, value, ...onSite })),
+        ...scan.emails.map((value) => ({ kind: 'email' as const, value, ...onSite })),
+      ],
+      payload.contacts
+    );
     payload.lead = scoreLead(payload, Boolean(scan.error));
 
     const updateOps: any = { $set: payload };

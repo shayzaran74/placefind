@@ -172,6 +172,7 @@ dialog::backdrop { background: rgb(10 20 15 / .45); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 .reasons { display: flex; flex-wrap: wrap; gap: .35rem; }
 .notice { padding: .65rem .85rem; border-radius: 8px; background: var(--warn-soft); color: var(--warn); font-size: .9rem; overflow-wrap: anywhere; }
+.notice.bad { background: var(--danger-soft); color: var(--danger); }
 .menu-cat { border-top: 1px solid var(--line); padding: .6rem 0; }
 .menu-cat summary { color: var(--text); font-size: .95rem; }
 .menu-cat li { display: flex; gap: .75rem; align-items: start; padding: .55rem 0; }
