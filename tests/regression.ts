@@ -202,6 +202,14 @@ test('auth, CSRF and information exposure', async () => {
   assert.equal((await call('POST', '/api/v1/venues/bulk', { ids: [], action: 'delete' }, evil)).status, 403);
 });
 
+test('a form POST left over from the Cloudflare check opens the dashboard', async () => {
+  const headers = { authorization: auth, origin: base, 'content-type': 'application/x-www-form-urlencoded' };
+  const response = await fetch(`${base}/?v=3`, { method: 'POST', headers, body: 'x=1' });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /<title>/);
+  assert.equal((await fetch(`${base}/`, { method: 'POST' })).status, 401);
+});
+
 test('SSRF guard', async () => {
   for (const host of ['127.0.0.1', '10.1.2.3', '[::1]', '[::ffff:7f00:1]', '169.254.169.254', 'mongo', 'a.internal']) {
     assert.ok(isForbiddenHostname(host), host);

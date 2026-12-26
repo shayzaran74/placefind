@@ -96,6 +96,9 @@ const indexHtml = fs
 app.get(['/', '/index.html'], (_req, res) => {
   res.set('Cache-Control', 'no-cache').type('html').send(indexHtml);
 });
+// After Cloudflare's browser check and our password prompt, the browser can
+// repeat the check's form POST here instead of asking for the page.
+app.post(['/', '/index.html'], (_req, res) => res.redirect(303, '/'));
 app.use(express.static(publicDir, { index: false }));
 
 // Throttle the API surface only; static assets stay unmetered.
