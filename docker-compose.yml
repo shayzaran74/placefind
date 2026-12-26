@@ -39,6 +39,8 @@ services:
       CDN_BASE_URL: ${CDN_BASE_URL:-}
       ALLOW_MOCK_DATA: ${ALLOW_MOCK_DATA:-false}
       UNSPLASH_ACCESS_KEY: ${UNSPLASH_ACCESS_KEY:-}
+      # Months until an unconverted venue is deleted; 0 turns deletion off.
+      RETENTION_MONTHS: ${RETENTION_MONTHS:-12}
       PLAYWRIGHT_ENABLED: ${PLAYWRIGHT_ENABLED:-true}
       PLAYWRIGHT_EXECUTABLE_PATH: /usr/bin/chromium-browser
     volumes:

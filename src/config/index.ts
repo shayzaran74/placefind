@@ -108,6 +108,9 @@ export const config = {
    */
   allowMockData: bool(process.env.ALLOW_MOCK_DATA, process.env.NODE_ENV !== 'production'),
 
+  /** Months until a venue that is neither customer nor opted out is deleted; 0 keeps everything. */
+  retentionMonths: Math.max(0, int(process.env.RETENTION_MONTHS, 0)),
+
   rateLimitWindowMs: int(process.env.RATE_LIMIT_WINDOW_MS, 60_000),
   rateLimitMax: int(process.env.RATE_LIMIT_MAX, 120),
 };

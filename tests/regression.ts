@@ -166,6 +166,38 @@ test('contacts keep their source, and an opt-out holds', async () => {
   assert.equal((await call('DELETE', `/api/v1/venues/${id}`)).status, 200);
 });
 
+test('expired venues are deleted, customers and refusals are kept', async () => {
+  const { config } = await import('../src/config');
+  const { deleteExpiredVenues, retentionStats } = await import('../src/services/retention');
+  const ago = (days: number) => new Date(Date.now() - days * 86_400_000);
+  const row = (id: string, created: number, crm?: object) => ({
+    google_place_id: `ret-${id}`, name: id, address: { formatted: 'x' }, created_at: ago(created), crm,
+  });
+  await Venue.collection.insertMany([
+    row('old', 400), row('old-lost', 700, { status: 'lost', updated_at: ago(400) }),
+    row('soon', 350), row('recent-call', 700, { status: 'contacted', updated_at: ago(10) }),
+    row('customer', 900, { status: 'won', updated_at: ago(800) }),
+    row('refused', 900, { status: 'do_not_contact', updated_at: ago(800) }),
+  ] as any[]);
+  const left = async () => (await Venue.find({ google_place_id: /^ret-/ }).sort('name').lean()).map((v) => v.name);
+  const total = await Venue.countDocuments();
+
+  assert.equal(config.retentionMonths, 0);
+  assert.equal(await deleteExpiredVenues(), 0);
+  config.retentionMonths = 12;
+  try {
+    assert.equal((await retentionStats()).due_in_30_days, 3);
+    const until = async (id: string) =>
+      (await call('GET', `/api/v1/venues/${(await Venue.findOne({ google_place_id: `ret-${id}` }))!._id}`)).json.data.retention_until;
+    assert.equal(await until('customer'), null);
+    assert.ok(new Date(await until('soon')) > new Date());
+    assert.equal(await deleteExpiredVenues(), 2);
+  } finally { config.retentionMonths = 0; }
+  assert.deepEqual(await left(), ['customer', 'recent-call', 'refused', 'soon']);
+  assert.equal(await Venue.countDocuments(), total - 2);
+  await Venue.deleteMany({ google_place_id: /^ret-/ });
+});
+
 test('Turkish search ignores İ/i/ı differences', async () => {
   for (const query of ['city=istanbul', 'city=ISTANBUL', 'district=kadikoy', 'q=dogru%20isim']) {
     assert.equal((await call('GET', `/api/v1/venues?${query}`)).json.pagination.total, 1, query);

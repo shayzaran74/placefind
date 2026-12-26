@@ -232,6 +232,13 @@ curl "http://localhost:3000/api/v1/venues/export?format=csv&city=İstanbul&has_e
   değişikliği ve silme işaretli mekanları atlar, dışa aktarımlarda telefon ve
   e-posta boş bırakılır. İşaret yalnızca tek mekan üzerinden kaldırılır.
 
+## Saklama süresi
+
+`RETENTION_MONTHS` dolunca mekan kaydı menüsü ve notlarıyla silinir; kontrol açılışta
+ve günde bir çalışır. Süre, kaydın ilk eklenmesinden veya satış takibindeki son
+değişiklikten (hangisi yeniyse) başlar; yeniden tarama süreyi uzatmaz. "Müşteri oldu"
+ve "İletişime geçme" durumundakiler silinmez. İndirilmiş görseller diskte kalır.
+
 ## Veri sağlayıcılığı (provenance)
 
 Platform bir veri istihbarat ürünü olduğu için **veri uydurmaz**:
@@ -265,6 +272,7 @@ Tam liste için `.env.example`. Öne çıkanlar:
 | `RATE_LIMIT_MAX` | `120` | `/api` için dakikalık istek limiti |
 | `PLACES_PROVIDER` | `maps_scraper` | Birincil veri kaynağı |
 | `PLACES_FALLBACK_PROVIDERS` | `outscraper,apify` | Engel durumunda sırayla denenir |
+| `RETENTION_MONTHS` | `0` (compose: `12`) | Müşteri olmayan mekanların silineceği süre, ay; `0` kapatır |
 | `MAPS_LOCALE` | `en` | Maps arayüz dili; `en` ayrıştırmayı stabil tutar |
 | `SCRAPER_MIN/MAX_DELAY_MS` | `2000`/`3000` | İstekler arası rastgele bekleme |
 | `SCRAPER_MAX_SCROLLS` | `15` | Sonuç listesinde maksimum kaydırma |

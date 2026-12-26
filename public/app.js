@@ -179,9 +179,9 @@ async function loadVenues({ page = 1, quiet = false } = {}) {
 }
 
 async function loadStats() {
-  const { summary, by_city: cities, by_qr_provider: platforms } = await api('/venues/stats');
+  const { summary, by_city: cities, by_qr_provider: platforms, retention } = await api('/venues/stats');
   $('#summary').textContent = summary.total_venues
-    ? `${number.format(summary.total_venues)} mekan, ${number.format(summary.hot_leads)} sıcak fırsat, ${number.format(summary.menu_items)} menü ürünü`
+    ? `${number.format(summary.total_venues)} mekan, ${number.format(summary.hot_leads)} sıcak fırsat, ${number.format(summary.menu_items)} menü ürünü${retention.due_in_30_days ? `. ${number.format(retention.due_in_30_days)} kaydın saklama süresi 30 gün içinde doluyor` : ''}`
     : '';
   $('#cities').innerHTML = cities.map((row) => `<option value="${esc(row.city)}">`).join('');
   const select = filters.elements.provider;
@@ -358,6 +358,7 @@ function drawerHtml(venue) {
     ['Saatler', (venue.opening_hours?.weekday_text || []).map(esc).join('<br>')],
     ['Ödeme', esc((venue.payment_methods || []).join(', '))],
     ['Son tarama', esc(date(venue.enrichment?.last_run_at))],
+    ['Silinme tarihi', venue.retention_until ? `${esc(day(venue.retention_until))}<span class="sub">Satış takibini güncellerseniz süre yeniden başlar</span>` : ''],
   ].filter(([, value]) => value);
 
   return `<header>

@@ -11,6 +11,7 @@ import { ExporterService, ExportFormat, EXPORT_FORMATS } from '../services/expor
 import { ScraperService } from '../services/scraper.service';
 import { ScannerService } from '../services/scanner.service';
 import { isOptedOut, mergeContactSources, PHONE_PATTERNS, PHONE_TYPES, PhoneType } from '../services/contactPolicy';
+import { retentionStats, retentionUntil } from '../services/retention';
 import { scoreLead } from '../services/leadScore';
 import { turkishPattern } from '../services/textMatch';
 import { isForbiddenHostname } from '../services/netGuard';
@@ -778,6 +779,7 @@ export class VenueController {
       by_city: byCity.map((r) => ({ city: r._id, count: r.count })),
       by_data_source: bySource.map((r) => ({ source: r._id, count: r.count })),
       by_crm_status: byCrm.map((r) => ({ status: r._id, count: r.count })),
+      retention: await retentionStats(),
       image_pipeline: ImageService.storageStats(),
       queue: await getQueueStats(),
       providers: providerStatus(),
@@ -829,7 +831,7 @@ export class VenueController {
     const venue = await Venue.findById(req.params.id).lean();
     if (!venue) throw new ApiError(404, 'Venue not found');
 
-    res.json({ status: 'success', data: venue });
+    res.json({ status: 'success', data: { ...venue, retention_until: retentionUntil(venue) } });
   });
 
   /** GET /api/v1/venues/:id/export?format=json|xml|csv */

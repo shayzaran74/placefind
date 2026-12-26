@@ -20,6 +20,7 @@ import { GooglePlacesService } from './services/googlePlaces.service';
 import { providerStatus } from './providers';
 import { scoreLead } from './services/leadScore';
 import { repairStoredVenues } from './services/repair';
+import { scheduleRetention } from './services/retention';
 import { ImageService } from './services/image.service';
 
 const app = express();
@@ -210,6 +211,7 @@ async function bootstrap(): Promise<void> {
     }
 
     await connectMongoDB();
+    scheduleRetention();
 
     const server = app.listen(config.port, () => {
       console.log(`🚀 [PlaceFind SaaS] Dashboard running at http://localhost:${config.port}`);
