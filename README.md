@@ -242,6 +242,14 @@ ve "İletişime geçme" durumundakiler silinmez. İndirilmiş görseller diskte 
 Sunucudaki yedekler de telefon ve e-posta içerir. `scripts/prune-backups.sh` her gün
 cron ile çalışır: 30 günden eski yedekleri siler, en yenisini 12 aya kadar tutar.
 
+`scripts/backup.sh` her gece veritabanını ve `.env` dosyasını
+`~/placefind-backup-TARİH-SAAT` klasörüne yedekler; görseller dahil değildir. Betikler
+sunucuda `/opt/placefind/` altındadır. Geri yükleme, mevcut kayıtların yerine geçer:
+
+```bash
+docker compose exec -T mongo mongorestore --drop --archive --gzip < ~/placefind-backup-TARİH-SAAT/mongo.gz
+```
+
 ## Veri sağlayıcılığı (provenance)
 
 Platform bir veri istihbarat ürünü olduğu için **veri uydurmaz**:
