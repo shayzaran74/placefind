@@ -239,6 +239,9 @@ ve günde bir çalışır. Süre, kaydın ilk eklenmesinden veya satış takibin
 değişiklikten (hangisi yeniyse) başlar; yeniden tarama süreyi uzatmaz. "Müşteri oldu"
 ve "İletişime geçme" durumundakiler silinmez. İndirilmiş görseller diskte kalır.
 
+Sunucudaki yedekler de telefon ve e-posta içerir. `scripts/prune-backups.sh` her gün
+cron ile çalışır: 30 günden eski yedekleri siler, en yenisini 12 aya kadar tutar.
+
 ## Veri sağlayıcılığı (provenance)
 
 Platform bir veri istihbarat ürünü olduğu için **veri uydurmaz**:
